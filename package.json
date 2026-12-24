@@ -33,12 +33,13 @@
   },
   "scripts": {
     "dev": "wrangler dev",
-    "build": "esbuild src/index.js --bundle --format=esm --platform=browser --target=es2022 --outfile=dist/worker.js",
+    "build": "node scripts/build.mjs",
     "test": "npm run build && node --test --test-concurrency=1 test/*.test.js",
     "check": "npm test",
     "db:migrations:apply": "wrangler d1 migrations apply TG_BOT_DB --remote",
     "db:migrations:apply:local": "wrangler d1 migrations apply TG_BOT_DB --local",
-    "deploy": "npm run db:migrations:apply && wrangler deploy",
+    "deploy": "wrangler deploy",
+    "postdeploy": "node scripts/optional-migrations.mjs",
     "setup": "node scripts/setup-local.mjs"
   },
   "devDependencies": {

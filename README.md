@@ -23,10 +23,27 @@
 点顶部 **Deploy to Cloudflare** 按钮，Cloudflare 会自动完成：
 
 1. 在你的 GitHub 账号下克隆出一个新仓库；
-2. **自动创建并绑定 D1 数据库**（绑定名固定为 `TG_BOT_DB`，部署按钮会自动替换占位 `database_id`）；
+2. **自动创建并绑定 D1 数据库**（绑定名固定为 `TG_BOT_DB`，部署按钮会把官方占位符 `"<DATABASE_ID>"` 替换为真实 UUID）；
 3. 在部署配置页提示你填写变量；
-4. 执行数据库迁移（`wrangler d1 migrations apply TG_BOT_DB --remote`）并部署 Worker；
+4. 部署 Worker（表结构由运行时的 `ensureDatabase` 在首次访问 `/setup` 时通过 D1 绑定自动建全；若部署命令走 `npm run deploy` 且构建 Token 有 D1 权限，还会尽力执行远程 SQL migrations）；
 5. 接入 **Workers Builds**：以后你往这个仓库 `git push`，就会自动构建并上线。
+
+### 如果你不是点按钮，而是手动“导入 Git 仓库”到 Workers Builds
+
+**请特别注意**：Cloudflare 的 **Workers Builds 导入已有 Git 仓库** 流程**不会自动创建 D1，也不会改写 `database_id`**，且默认 Deploy command 固定为 `npx wrangler deploy`（存在云端 Settings → Build 设置里，不会自动调用 `package.json` 的 `deploy` 脚本）。官方自动生成的构建 Token 默认也没有 D1 Read/Edit 权限。
+
+本仓库对此做了兼容处理（`scripts/build.mjs` 在 `WORKERS_CI=1` 下自动解析真实 D1 ID），你只需给一次真实 D1 ID（任选一种）：
+
+- **方式 A：加构建变量（推荐，不动仓库文件）**
+  1. Cloudflare 控制台 → **Storage & Databases → D1 SQL database → Create database**，名字如 `tg-bot-db`，创建后复制 **Database ID (UUID)**。
+  2. 打开你的 Worker / Builds 项目 → **Settings → Build → Build variables and secrets** → 添加普通变量：
+     - 名称：`D1_DATABASE_ID`
+     - 值：刚复制的 UUID
+  3. 保存后回到构建记录点 **Retry build / 重新部署**（或 push 任意提交触发新构建）。之后每次自动构建都会使用它。
+
+- **方式 B：直接改仓库配置**：把 `wrangler.json` 中 `d1_databases[0].database_id` 的 `"<DATABASE_ID>"` 改成你的真实 UUID 并 push。
+
+> 表结构不需要构建 Token 具备 D1 权限：Worker 部署成功后，你打开 `/setup` 点击 **一键初始化 / 修复** 时，运行时会通过 D1 绑定自动 `CREATE TABLE IF NOT EXISTS` 并补齐缺失列。
 
 ### 第 1 步：在部署页面填写配置
 
@@ -157,7 +174,7 @@ npm run setup
 npm run deploy
 ```
 
-> ⚠️ **注意**：仓库自带的 `wrangler.json` 里 `database_id` 是全零占位值，专门供 Deploy 按钮自动替换。**不要在不改配置的情况下直接执行 `npm run deploy` / `wrangler deploy`**——本地部署请先运行一次 `npm run setup` 写入真实 D1 ID，或在 `wrangler.json` 手动填入已存在的 `database_id`。
+> ⚠️ **注意**：仓库自带的 `wrangler.json` 里 `database_id` 是官方占位符 `"<DATABASE_ID>"`（供 Deploy 按钮识别替换，或由 Workers Builds 构建脚本通过 `D1_DATABASE_ID` 替换）。本地直接执行 `npm run deploy` 前请先运行一次 `npm run setup` 自动写入真实 D1 ID，或手动填入真实 `database_id`。
 
 也可以纯手动执行 Wrangler（先改好 `wrangler.json` 的 `database_id` 和 `BOT_TOKEN` 等 Secrets）：
 
@@ -230,7 +247,9 @@ npx wrangler d1 export TG_BOT_DB --remote --output backup.sql
 ├── migrations/
 │   └── 0001_init.sql   # 版本化 D1 初始迁移
 ├── scripts/
-│   └── setup-local.mjs # 跨平台交互式本地部署脚本
+│   ├── setup-local.mjs # 跨平台交互式本地部署脚本
+│   ├── build.mjs       # esbuild 打包 + Workers Builds 下自动解析真实 D1 database_id
+│   └── optional-migrations.mjs # postdeploy 尽力执行远程 SQL 迁移（无权限也不阻塞上线）
 ├── test/               # node:sqlite 单元测试 + Miniflare(workerd/D1) 端到端测试
 ├── legacy/             # 归档的旧版 v3.70 单文件代码，便于对照
 ├── wrangler.json       # Workers Builds / Deploy 按钮 / Wrangler 共用配置
@@ -239,7 +258,7 @@ npx wrangler d1 export TG_BOT_DB --remote --output backup.sql
 
 ### 本次一并修掉的旧版隐患
 
-- **不再每次请求跑一遍全量建表**：旧版每个请求都 `ctx.waitUntil(dbInit)`，新版按 isolate 单飞初始化一次，正式环境由部署脚本执行 D1 migrations。
+- **不再每次请求跑一遍全量建表**：旧版每个请求都 `ctx.waitUntil(dbInit)`，新版按 isolate 单飞初始化一次；正式部署提供版本化 `migrations/`，同时运行时 schema 兜底不依赖构建 Token 的 D1 权限，首次访问 `/setup` 即可自动建表/补列。
 - **不再提前标记已处理然后秒回 200 丢消息**：改为处理完成后再返回 200；异常时删除 `processed_updates` 占位并返回 500 让 Telegram 重推，同时释放话题失败锁。验证码已发出的非关键副作用（reaction、收件箱卡片）不会导致重复转发。
 - **查询 SQL 报错不再被当成“新用户”**：`sql()` 出错直接抛出进入重试流程，不再返回 `null` 触发假新用户逻辑。
 - **防呆与安全补丁**：

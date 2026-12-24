@@ -11,7 +11,7 @@
     {
       "binding": "TG_BOT_DB",
       "database_name": "tg-bot-db",
-      "database_id": "00000000-0000-0000-0000-000000000000"
+      "database_id": "<DATABASE_ID>"
     }
   ],
   "keep_vars": true,

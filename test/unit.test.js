@@ -16,7 +16,11 @@ import {
 import { resetRuntimeCaches } from "../src/config.js";
 import { api, verifyTelegramInitData } from "../src/telegram.js";
 import { getUMeta, normalizeBaseUrl, safeRegexTest } from "../src/utils.js";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { deriveSecretHex, extractWorkersDevUrl, parseDotenv } from "../scripts/setup-local.mjs";
+import { isPlaceholderDatabaseId, prepareWranglerD1ForBuild } from "../scripts/build.mjs";
 
 function makeEnv() {
   resetDbInitForTests();
@@ -196,5 +200,62 @@ test("Telegram 429 退避超过总时长上限后不再被外层 catch 二次快
   } finally {
     globalThis.fetch = origFetch;
     globalThis.setTimeout = origSetTimeout;
+  }
+});
+
+test("Workers Builds D1 ID 解析：环境变量优先、真实 ID 保留、列表查找成功、无权限时给出清晰指引", () => {
+  const realA = "11111111-2222-3333-4444-555555555555";
+  const realB = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+  assert.equal(isPlaceholderDatabaseId(""), true);
+  assert.equal(isPlaceholderDatabaseId("<DATABASE_ID>"), true);
+  assert.equal(isPlaceholderDatabaseId("00000000-0000-0000-0000-000000000000"), true);
+  assert.equal(isPlaceholderDatabaseId(realA), false);
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tg-d1-build-"));
+  try {
+    const cfgPath = path.join(dir, "wrangler.json");
+    const writeCfg = id => fs.writeFileSync(cfgPath, JSON.stringify({ name: "x", d1_databases: [{ binding: "TG_BOT_DB", database_name: "tg-bot-db", database_id: id }] }), "utf8");
+    const readId = () => JSON.parse(fs.readFileSync(cfgPath, "utf8")).d1_databases[0].database_id;
+
+    // 1. D1_DATABASE_ID 优先，不调用 runner
+    writeCfg("<DATABASE_ID>");
+    let r = prepareWranglerD1ForBuild({
+      configPath: cfgPath,
+      env: { D1_DATABASE_ID: realB },
+      wranglerRunner: () => { throw new Error("should not call runner"); }
+    });
+    assert.equal(r.source, "env:D1_DATABASE_ID");
+    assert.equal(readId(), realB);
+
+    // 2. wrangler.json 已是真实 UUID：保留且不调用 runner
+    writeCfg(realA);
+    r = prepareWranglerD1ForBuild({
+      configPath: cfgPath,
+      env: {},
+      wranglerRunner: () => { throw new Error("should not call runner"); }
+    });
+    assert.equal(r.source, "wrangler.json");
+    assert.equal(readId(), realA);
+
+    // 3. 占位 ID + 构建 Token 可列库：自动匹配同名 D1
+    writeCfg("<DATABASE_ID>");
+    r = prepareWranglerD1ForBuild({
+      configPath: cfgPath,
+      env: {},
+      wranglerRunner: () => ({ code: 0, stdout: JSON.stringify([{ name: "tg-bot-db", uuid: realB }]), stderr: "" })
+    });
+    assert.equal(r.source, "wrangler-cli");
+    assert.equal(readId(), realB);
+
+    // 4. 占位 ID + Token 无 D1 权限：给出含 D1_DATABASE_ID 的明确报错而不是难懂的 10181
+    writeCfg("<DATABASE_ID>");
+    assert.throws(() => prepareWranglerD1ForBuild({
+      configPath: cfgPath,
+      env: {},
+      wranglerRunner: () => ({ code: 1, stdout: "", stderr: "authentication error" })
+    }), /D1_DATABASE_ID/);
+    assert.equal(readId(), "<DATABASE_ID>");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
