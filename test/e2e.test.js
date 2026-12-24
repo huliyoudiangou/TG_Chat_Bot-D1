@@ -1,0 +1,457 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import { BOT_TOKEN, ORIGIN, expectedSecret, groupMsg, privateMsg, startHarness, waitFor } from "./harness.js";
+
+function signInitData(user, token = BOT_TOKEN) {
+  const params = new URLSearchParams({
+    auth_date: String(Math.floor(Date.now() / 1000)),
+    user: JSON.stringify(user)
+  });
+  const dataCheck = [...params.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([k, v]) => `${k}=${v}`).join("\n");
+  const secret = crypto.createHmac("sha256", "WebAppData").update(token).digest();
+  params.set("hash", crypto.createHmac("sha256", secret).update(dataCheck).digest("hex"));
+  return params.toString();
+}
+
+test("一键 Web 初始化：自动派生 Secret、自动 setWebhook、同源防护与初始化后锁定", async t => {
+  const h = await startHarness();
+  t.after(() => h.close());
+
+  // 首次访问 setup 前健康检查返回 503
+  const health0 = await h.fetch("/healthz");
+  assert.equal(health0.status, 503);
+
+  const { status, json, csrf } = await h.setup();
+  assert.equal(status, 200);
+  assert.equal(json.ok, true, JSON.stringify(json.checks, null, 2));
+  assert.equal(json.bot.username, "test_bot");
+
+  // 跨站 Origin 必须拒绝
+  const evil = await h.fetch("/api/setup", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: "https://evil.example" },
+    body: JSON.stringify({ csrf })
+  });
+  assert.equal(evil.status, 403);
+
+  // 跨站请求被拒绝时不会触发 setWebhook
+  const st = await h.mockState();
+  assert.equal(st.state.webhook.url, `${ORIGIN}/webhook`);
+  assert.equal(st.state.webhook.secretToken, expectedSecret());
+  assert.match(st.state.webhook.secretToken, /^[0-9a-f]{64}$/);
+  assert.deepEqual(st.state.webhook.allowed_updates, ["message", "edited_message", "callback_query"]);
+
+  // 初始化完成后匿名访问 API 被拒绝
+  const locked = await h.fetch("/api/setup", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: ORIGIN },
+    body: JSON.stringify({ csrf })
+  });
+  assert.equal(locked.status, 401);
+});
+
+test("Webhook 密钥校验、update 幂等与瞬时异常释放幂等位以便 Telegram 重推", async t => {
+  const h = await startHarness();
+  t.after(() => h.close());
+  await h.setup();
+
+  const bad = await h.webhook(privateMsg(222, "hello", 500001), { secret: "wrong-secret" });
+  assert.equal(bad.status, 403);
+  let st = await h.mockState();
+  assert.equal(st.calls.filter(c => c.method === "sendMessage").length, 0);
+
+  const uid1 = 500002;
+  const r1 = await h.webhook(privateMsg(111, "/start", uid1));
+  assert.equal(r1.status, 200);
+  const countPanel = async () => {
+    const s = await h.mockState();
+    return s.calls.filter(c => c.method === "sendMessage" && Number(c.body.chat_id) === 111 && String(c.body.text).includes("控制面板")).length;
+  };
+  assert.equal(await countPanel(), 1);
+
+  // 同一个 update_id 重发不会重复执行
+  const dup = await h.webhook(privateMsg(111, "/start", uid1));
+  assert.equal(dup.status, 200);
+  assert.equal(await countPanel(), 1);
+
+  // 注入一次性非重试型 sendMessage 失败（非重试错误也不应被 api() 无意义重试 4 次）
+  await h.mockPatch({ fail: { sendMessage: 1 }, failStatus: 400 });
+  const beforeFail = (await h.mockState()).calls.filter(c => c.method === "sendMessage").length;
+  const uidFail = 500003;
+  const failRes = await h.webhook(privateMsg(222, "第一次消息", uidFail));
+  assert.equal(failRes.status, 500);
+  const afterFailCalls = (await h.mockState()).calls.filter(c => c.method === "sendMessage").slice(beforeFail);
+  assert.equal(afterFailCalls.length, 1, "400 业务错误不应触发指数退避重试");
+
+  const d1 = await h.db();
+  const rowAfterFail = await d1.prepare("SELECT * FROM processed_updates WHERE update_id = ?").bind(String(uidFail)).first();
+  assert.equal(rowAfterFail, null, "失败后必须释放 processed_updates 占位");
+
+  // 清除故障后原样重推成功，用户收到问答验证
+  await h.mockPatch({ fail: { sendMessage: 0 } });
+  const retryRes = await h.webhook(privateMsg(222, "第一次消息", uidFail));
+  assert.equal(retryRes.status, 200);
+  const uRow = await d1.prepare("SELECT user_state FROM users WHERE user_id = ?").bind("222").first();
+  assert.equal(uRow.user_state, "pending_verification");
+});
+
+test("默认零密钥问答验证 + /bind 绑定话题群 + 双向转发与群命令不误发给用户", async t => {
+  const h = await startHarness();
+  t.after(() => h.close());
+  await h.setup();
+
+  const gid = -1001234567890;
+
+  // 普通群成员不能绑定
+  await h.webhook(groupMsg(gid, 777, "/bind@test_bot", 610001));
+  let row = await (await h.db()).prepare("SELECT value FROM config WHERE key='admin_group_id'").first();
+  assert.equal(row, null);
+
+  // 非话题群不能绑定
+  await h.mockPatch({
+    groups: { "-100999": { id: -100999, title: "普通群", type: "supergroup", is_forum: false, botStatus: "administrator", perms: { can_manage_topics: true } } }
+  });
+  const nonForumRes = await h.webhook(groupMsg(-100999, 111, "/bind@test_bot", 610002));
+  assert.equal(nonForumRes.status, 200);
+  let st = await h.mockState();
+  assert.ok(st.calls.some(c => c.method === "sendMessage" && String(c.body.text).includes("暂时不能绑定此群")));
+  row = await (await h.db()).prepare("SELECT value FROM config WHERE key='admin_group_id'").first();
+  assert.equal(row, null);
+
+  // 主管理员在话题群绑定成功
+  const bindRes = await h.webhook(groupMsg(gid, 111, "/bind@test_bot", 610003));
+  assert.equal(bindRes.status, 200);
+  row = await (await h.db()).prepare("SELECT value FROM config WHERE key='admin_group_id'").first();
+  assert.equal(String(row.value), String(gid));
+
+  // 默认无需 Turnstile/reCAPTCHA，先走问答验证
+  await h.webhook(privateMsg(555, "你好", 610004));
+  let u = await (await h.db()).prepare("SELECT user_state, topic_id FROM users WHERE user_id='555'").first();
+  assert.equal(u.user_state, "pending_verification");
+  assert.equal(u.topic_id, null);
+
+  await h.webhook(privateMsg(555, "2", 610005));
+  u = await (await h.db()).prepare("SELECT user_state, topic_id FROM users WHERE user_id='555'").first();
+  assert.equal(u.user_state, "verified");
+
+  // 验证后发送真实消息 -> 自动建用户话题并转发
+  await h.webhook(privateMsg(555, "需要帮助", 610006));
+  u = await (await h.db()).prepare("SELECT user_state, topic_id FROM users WHERE user_id='555'").first();
+  assert.ok(u.topic_id, "用户话题 ID 应写入 D1");
+  const tid = u.topic_id;
+  st = await h.mockState();
+  assert.ok(st.calls.some(c => c.method === "forwardMessage" && c.body.message_thread_id === tid && String(c.body.chat_id) === String(gid)));
+
+  // 管理员在话题里回复 -> copyMessage 给对应用户
+  await h.webhook(groupMsg(gid, 111, "您好，请问需要什么帮助", 610007, { message_thread_id: Number(tid) }));
+  st = await h.mockState();
+  assert.ok(
+    st.calls.some(c => c.method === "copyMessage" && String(c.body.chat_id) === "555" && String(c.body.from_chat_id) === String(gid)),
+    "管理员话题回复应通过 copyMessage 转发给用户 555"
+  );
+
+  // 群命令不能被当成回复 copy 给某个用户
+  await h.webhook(groupMsg(gid, 111, "/bind@test_bot", 610008, { message_thread_id: Number(tid) }));
+  st = await h.mockState();
+  const badCopies = st.calls.filter(c => c.method === "copyMessage" && String(c.body.from_chat_id) === String(gid) && Number(c.body.chat_id) !== 555 && Number(c.body.chat_id) !== 111);
+  assert.equal(badCopies.length, 0);
+});
+
+test("/doctor、回调按钮权限与主管理员专属网页链接 /web", async t => {
+  const h = await startHarness();
+  t.after(() => h.close());
+  await h.setup();
+
+  const dRes = await h.webhook(privateMsg(111, "/doctor", 710001));
+  assert.equal(dRes.status, 200);
+  let st = await h.mockState();
+  assert.ok(st.calls.some(c => c.method === "sendMessage" && String(c.body.text).includes("系统体检报告")));
+
+  const beforeSetWh = st.calls.filter(c => c.method === "setWebhook").length;
+  await h.webhook({
+    update_id: 710002,
+    callback_query: {
+      id: "cb1",
+      from: { id: 222, first_name: "stranger" },
+      data: "config:repair_webhook",
+      message: { message_id: 50, chat: { id: 222, type: "private" } }
+    }
+  });
+  st = await h.mockState();
+  assert.equal(st.calls.filter(c => c.method === "setWebhook").length, beforeSetWh, "非主管理员点修复按钮不得改 Webhook");
+  assert.ok(st.calls.some(c => c.method === "answerCallbackQuery" && c.body.text.includes("主管理员")));
+
+  await h.webhook(privateMsg(111, "/web", 710003));
+  st = await h.mockState();
+  const linkMsg = st.calls.filter(c => c.method === "sendMessage" && String(c.body.text).includes("/setup?key=")).pop();
+  assert.ok(linkMsg, "应私发专属网页链接");
+  const key = /[?&]key=([0-9a-f]{48})/.exec(linkMsg.body.text)?.[1];
+  assert.ok(key);
+
+  const page = await h.fetch(`/setup?key=${key}`);
+  const html = await page.text();
+  const csrf = /const CSRF = "([0-9a-f]+)"/.exec(html)[1];
+  const r = await h.fetch(`/api/doctor?key=${key}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: ORIGIN },
+    body: JSON.stringify({ csrf, key })
+  });
+  assert.equal(r.status, 200);
+  const report = await r.json();
+  assert.ok(Array.isArray(report.checks) && report.checks.length >= 5);
+});
+
+test("人机验证缺密钥时绝不静默放行用户，面板轮换只选已配置密钥的模式", async t => {
+  const h = await startHarness({ ENABLE_VERIFY: "true" }); // 环境里强制开启但没有任何 Turnstile 密钥
+  t.after(() => h.close());
+  await h.setup();
+
+  await h.webhook(privateMsg(333, "/start", 810001));
+  let u = await (await h.db()).prepare("SELECT user_state FROM users WHERE user_id='333'").first();
+  assert.notEqual(u.user_state, "verified", "验证配置异常时不能标记为已验证");
+
+  let st = await h.mockState();
+  assert.ok(st.calls.some(c => c.method === "sendMessage" && String(c.body.chat_id) === "333" && String(c.body.text).includes("安全验证组件暂时不可用")));
+  assert.ok(st.calls.some(c => c.method === "sendMessage" && String(c.body.chat_id) === "111" && String(c.body.text).includes("验证功能配置异常")));
+
+  // 面板点击轮换模式：没有配置任何验证码密钥时只回到“关闭”并明确提示
+  await h.webhook({
+    update_id: 810002,
+    callback_query: {
+      id: "cb-rotate",
+      from: { id: 111, first_name: "Admin" },
+      data: "config:rotate_mode",
+      message: { message_id: 77, chat: { id: 111, type: "private" } }
+    }
+  });
+  st = await h.mockState();
+  assert.ok(st.calls.some(c => c.method === "editMessageText" && String(c.body.text).includes("尚未在 Secrets 中配置")));
+
+  const cfg = await (await h.db()).prepare("SELECT value FROM config WHERE key='enable_verify'").first();
+  assert.equal(cfg.value, "false");
+});
+
+test("切换绑定新群时自动重置旧群话题指针与聚合话题缓存", async t => {
+  const h = await startHarness({ ADMIN_GROUP_ID: "-1001234567890" });
+  t.after(() => h.close());
+  await h.setup();
+
+  const d1 = await h.db();
+  await d1.prepare("INSERT INTO users (user_id, user_state, topic_id) VALUES ('777', 'verified', '321')").run();
+  await d1.prepare("INSERT INTO config (key, value) VALUES ('unread_topic_id', '999')").run();
+
+  const gidB = -1005555555555;
+  await h.mockPatch({
+    groups: { [String(gidB)]: { id: gidB, title: "第二客服群", type: "supergroup", is_forum: true, botStatus: "administrator", perms: { can_manage_topics: true } } }
+  });
+  const r = await h.webhook(groupMsg(gidB, 111, `/bind`, 910001));
+  assert.equal(r.status, 200);
+
+  const userRow = await d1.prepare("SELECT topic_id FROM users WHERE user_id='777'").first();
+  assert.equal(userRow.topic_id, null);
+  const unreadRow = await d1.prepare("SELECT value FROM config WHERE key='unread_topic_id'").first();
+  assert.equal(unreadRow.value, "");
+
+  await waitFor(async () => {
+    const st = await h.mockState();
+    return st.calls.some(c => c.method === "sendMessage" && String(c.body.text).includes("已从旧群"));
+  });
+  assert.ok(BOT_TOKEN);
+});
+
+test("/verify 拒绝非法 nonce 防反射型 XSS，并输出带 nonce 的 CSP", async t => {
+  const h = await startHarness({ TURNSTILE_SITE_KEY: "0xSITE", TURNSTILE_SECRET_KEY: "0xSECRET" });
+  t.after(() => h.close());
+
+  const evilNonce = "</script><script>globalThis.pwned=1</script>";
+  const bad = await h.fetch(`/verify?user_id=123&nonce=${encodeURIComponent(evilNonce)}`);
+  assert.equal(bad.status, 400);
+  assert.ok(!(await bad.text()).includes("pwned"));
+
+  const ok = await h.fetch("/verify?user_id=123&nonce=abcdefghijklmnop1234");
+  assert.equal(ok.status, 200);
+  assert.match(ok.headers.get("content-security-policy") || "", /script-src 'nonce-[0-9a-f]+'/);
+  const html = await ok.text();
+  assert.match(html, /<script nonce="[0-9a-f]+">/);
+});
+
+test("开启人机验证后旧的 QA 待答状态不能直接答题绕过，完整 captcha → QA 链路正常", async t => {
+  const h = await startHarness({ TURNSTILE_SITE_KEY: "0xSITE", TURNSTILE_SECRET_KEY: "0xSECRET" });
+  t.after(() => h.close());
+  await h.setup();
+
+  // 用户先在默认纯 QA 模式进入待答状态
+  await h.webhook(privateMsg(444, "/start", 920001));
+  let u = await (await h.db()).prepare("SELECT user_state FROM users WHERE user_id='444'").first();
+  assert.equal(u.user_state, "pending_verification");
+
+  // 主管理员通过面板开启验证码（自动切到已配置密钥的 turnstile）
+  await h.webhook({
+    update_id: 920002,
+    callback_query: {
+      id: "cb-enable-cap",
+      from: { id: 111, first_name: "Admin" },
+      data: "config:rotate_mode",
+      message: { message_id: 11, chat: { id: 111, type: "private" } }
+    }
+  });
+
+  // 旧待答用户直接发答案 2：不能 verified，而应被要求去人机验证
+  const bypass = await h.webhook(privateMsg(444, "2", 920003));
+  assert.equal(bypass.status, 200);
+  u = await (await h.db()).prepare("SELECT user_state, user_info_json FROM users WHERE user_id='444'").first();
+  assert.equal(u.user_state, "pending_turnstile");
+  const nonce = JSON.parse(u.user_info_json).verify_nonce;
+  assert.ok(nonce);
+
+  // 模拟第三方 captcha 通过后的回调 -> 进入带 qa_after_captcha 标记的问答状态
+  const sub = await h.fetch("/submit_token", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      token: "turnstile-token-ok",
+      userId: "444",
+      nonce,
+      initData: signInitData({ id: 444, first_name: "U444" })
+    })
+  });
+  assert.equal(sub.status, 200);
+  u = await (await h.db()).prepare("SELECT user_state, user_info_json FROM users WHERE user_id='444'").first();
+  assert.equal(u.user_state, "pending_verification");
+  assert.equal(JSON.parse(u.user_info_json).qa_after_captcha, true);
+
+  // 此时回答正确答案才真正 verified
+  await h.webhook(privateMsg(444, "2", 920004));
+  u = await (await h.db()).prepare("SELECT user_state FROM users WHERE user_id='444'").first();
+  assert.equal(u.user_state, "verified");
+});
+
+test("已验证用户被屏蔽、重置或存在违禁词时，编辑历史私聊消息不会绕过规则通知管理群", async t => {
+  const h = await startHarness({ ADMIN_GROUP_ID: "-1001234567890" });
+  t.after(() => h.close());
+  await h.setup();
+
+  await h.webhook(privateMsg(555, "/start", 930001));
+  await h.webhook(privateMsg(555, "2", 930002));
+  await h.webhook(privateMsg(555, "建立话题", 930003));
+  let st = await h.mockState();
+  const baselineNotices = st.calls.filter(c => c.method === "sendMessage" && String(c.body.text).includes("用户修改了消息")).length;
+  assert.equal(baselineNotices, 0);
+
+  // 未屏蔽的正常编辑可以收到一次修改提示
+  await h.webhook({ update_id: 930004, edited_message: { ...privateMsg(555, "正常修改", 999999).message, text: "正常修改" } });
+  st = await h.mockState();
+  assert.equal(st.calls.filter(c => c.method === "sendMessage" && String(c.body.text).includes("用户修改了消息")).length, 1);
+
+  // 屏蔽后编辑不再推送
+  await (await h.db()).prepare("UPDATE users SET is_blocked=1 WHERE user_id='555'").run();
+  await h.webhook({ update_id: 930005, edited_message: { ...privateMsg(555, "屏蔽后偷发改动", 999998).message, text: "屏蔽后偷改" } });
+  st = await h.mockState();
+  assert.equal(st.calls.filter(c => c.method === "sendMessage" && String(c.body.text).includes("用户修改了消息")).length, 1);
+
+  // 解除屏蔽但 /reset 后（未重新验证）编辑也不推送
+  await (await h.db()).prepare("UPDATE users SET is_blocked=0 WHERE user_id='555'").run();
+  await h.webhook(privateMsg(111, "/reset 555", 930006));
+  await h.webhook({ update_id: 930007, edited_message: { ...privateMsg(555, "重置后偷改", 999997).message, text: "重置后偷改" } });
+  st = await h.mockState();
+  assert.equal(st.calls.filter(c => c.method === "sendMessage" && String(c.body.text).includes("用户修改了消息")).length, 1);
+
+  // 不存在的用户 /reset 不谎报成功
+  await h.webhook(privateMsg(111, "/reset 42424242", 930008));
+  st = await h.mockState();
+  assert.ok(st.calls.some(c => c.method === "sendMessage" && String(c.body.text).includes("无需重置")));
+});
+
+test("欢迎语/问题含 HTML 特殊字符时降级纯文本不陷入 500，长屏蔽词按钮不超过 64 字节且可删除", async t => {
+  const h = await startHarness();
+  t.after(() => h.close());
+  await h.setup();
+
+  const click = async (fromId, data, updateId) => {
+    return h.webhook({
+      update_id: updateId,
+      callback_query: { id: `cb${updateId}`, from: { id: fromId, first_name: "U" }, data, message: { message_id: 88, chat: { id: fromId, type: "private" } } }
+    });
+  };
+
+  // 通过面板设置含未闭合标签与裸 & 的欢迎语，再设置含 < 和 & 的自定义问题
+  await click(111, "config:edit:welcome_msg", 940001);
+  await h.webhook(privateMsg(111, "你好 <b>老板 & <tag", 940002));
+  await click(111, "config:edit:verif_q", 940003);
+  await h.webhook(privateMsg(111, "2 < 3 & 答案填 2？", 940004));
+
+  const r = await h.webhook(privateMsg(666, "/start", 940005));
+  assert.equal(r.status, 200, "自定义文本不应导致 webhook 500 重试循环");
+  let st = await h.mockState();
+  // 欢迎语第一次 HTML 解析失败降级纯文本，随后收到纯文本问题
+  assert.ok(st.calls.some(c => c.method === "sendMessage" && Number(c.body.chat_id) === 666 && c.body.text === "你好 <b>老板 & <tag" && !c.body.parse_mode));
+  assert.ok(st.calls.some(c => c.method === "sendMessage" && Number(c.body.chat_id) === 666 && String(c.body.text).includes("2 < 3 & 答案填 2？") && !c.body.parse_mode));
+
+  // 添加 50 个汉字的超长屏蔽词（50*3=150 字节），列表按钮回调仍须 <=64 字节
+  await click(111, "config:add:kw", 940006);
+  const longKw = "禁止词汇".repeat(12) + "中文测试词组结束"; // 50 字
+  await h.webhook(privateMsg(111, longKw, 940007));
+  await click(111, "config:menu:kw", 940008);
+
+  st = await h.mockState();
+  const panelEdit = st.calls.filter(c => (c.method === "editMessageText" || c.method === "sendMessage") && c.body.reply_markup?.inline_keyboard?.some(row => row.some(b => String(b.callback_data || "").startsWith("config:del:kw:")))).pop();
+  assert.ok(panelEdit, "应渲染出屏蔽词删除按钮");
+  for (const row of panelEdit.body.reply_markup.inline_keyboard) {
+    for (const btn of row) {
+      if (btn.callback_data) assert.ok(Buffer.byteLength(btn.callback_data, "utf8") <= 64, `回调超长: ${btn.callback_data}`);
+    }
+  }
+
+  // 点击第一个删除按钮按索引删除成功
+  const delCb = panelEdit.body.reply_markup.inline_keyboard.flat().find(b => String(b.callback_data || "").startsWith("config:del:kw:"))?.callback_data;
+  assert.ok(delCb);
+  await click(111, delCb, 940009);
+  const kwCfg = await (await h.db()).prepare("SELECT value FROM config WHERE key='block_keywords'").first();
+  assert.deepEqual(JSON.parse(kwCfg.value), []);
+});
+
+test("初始化接口 setWebhook 失败时不写入 setup_initialized 锁死匿名重试；doctor 网页按钮携带专属 key", async t => {
+  const h = await startHarness();
+  t.after(() => h.close());
+
+  await h.fetch("/setup"); // 建表并拿到页面
+  const html = await (await h.fetch("/setup")).text();
+  const csrf = /const CSRF = "([0-9a-f]+)"/.exec(html)[1];
+
+  await h.mockPatch({ fail: { setWebhook: 1 }, failStatus: 400 });
+  const failRes = await h.fetch("/api/setup", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: ORIGIN },
+    body: JSON.stringify({ csrf })
+  });
+  assert.equal(failRes.status, 207);
+  let initFlag = await (await h.db()).prepare("SELECT value FROM config WHERE key='setup_initialized'").first();
+  assert.notEqual(initFlag?.value, "true", "Webhook 设置失败不能锁定匿名重试");
+
+  // 立即用同一 CSRF 匿名重试应成功（失败计数已被消费完）
+  const okRes = await h.fetch("/api/setup", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: ORIGIN },
+    body: JSON.stringify({ csrf })
+  });
+  assert.equal(okRes.status, 200);
+  initFlag = await (await h.db()).prepare("SELECT value FROM config WHERE key='setup_initialized'").first();
+  assert.equal(initFlag?.value, "true");
+
+  // 初始化后私聊 /doctor 里的网页按钮也必须带 key 可直接使用
+  await h.webhook(privateMsg(111, "/doctor", 950001));
+  const st = await h.mockState();
+  const docMsg = st.calls.filter(c => c.method === "sendMessage" && String(c.body.text).includes("系统体检报告")).pop();
+  const urlBtn = docMsg.body.reply_markup.inline_keyboard.flat().find(b => b.url && b.url.includes("/setup?key="));
+  assert.ok(urlBtn, "体检报告里的网页初始化按钮必须带专属 key");
+  const pageHtml = await (await h.fetch(new URL(urlBtn.url).pathname + new URL(urlBtn.url).search)).text();
+  const pageCsrf = /const CSRF = "([0-9a-f]+)"/.exec(pageHtml)[1];
+  const key = new URL(urlBtn.url).searchParams.get("key");
+  const dr = await h.fetch(`/api/doctor?key=${key}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: ORIGIN },
+    body: JSON.stringify({ csrf: pageCsrf, key })
+  });
+  assert.equal(dr.status, 200);
+});

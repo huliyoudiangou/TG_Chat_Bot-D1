@@ -1,162 +1,304 @@
-# 🚀 Telegram 双向机器人 Cloudflare Worker
+# TG Chat Bot D1 · Telegram 双向客服机器人
 
-[![Cloudflare Workers](https://img.shields.io/badge/Cloudflare-Workers-FFC425?logo=cloudflare)](https://workers.cloudflare.com/)
-[![Telegram Bot API](https://img.shields.io/badge/Telegram-Bot_API-3AB3E0?logo=telegram)](https://core.telegram.org/bots/api)
-[![D1 Database](https://img.shields.io/badge/D1-Database-FFC425?logo=cloudflare)](https://developers.cloudflare.com/d1)
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/huliyoudiangou/TG_Chat_Bot-D1)
 
-> **企业级私聊托管与风控解决方案** - 通过 Cloudflare Worker + D1 数据库构建的高性能 Telegram 双向机器人，支持三模态验证、可视化协管系统和智能 CRM 管理
+基于 **Cloudflare Workers + D1** 的 Telegram 私聊托管 / 双向客服机器人：私聊消息自动转发到管理员群独立话题，管理员在话题里直接回复；内置人机/问答验证、CRM 备注、黑名单、协管、聚合收件箱与关键词自动回复。
 
-## ✨ 项目简介
-
-这是一个基于 **Cloudflare Worker** 和 **D1 数据库** 构建的高性能 Telegram 双向机器人。  
-**Telegram 双向机器人 Cloudflare Worker 混合验证版** 带来了质的飞跃：完美继承私聊消息转发到群组话题的 CRM 核心能力，更引入 **三模态混合验证系统**（Cloudflare/Google/关闭）与 **独立问题验证** 机制，配合全新可视化协管管理，为您提供企业级私聊托管与风控解决方案。
+> v4.0 重构重点：**一键部署、自动建库与迁移、自动绑定 Webhook、群内一键绑定管理群**。不再需要复制粘贴单文件代码，也不用再手动拼 `setWebhook` 链接。
 
 ---
 
-## 🔥 版本特性
+## ✨ 功能一览
 
-| 特性 | 说明 |
-|------|------|
-| 🛡️ **混合验证架构** | 首创验证模式热切换，支持 Cloudflare Turnstile、Google Recaptcha 及关闭模式一键轮询，应对不同网络环境 |
-| 🧩 **模块化风控** | “人机验证（Captcha）”与“问题验证（Q&A）”逻辑解耦，可双重开启加强防护，或仅开启问答降低门槛 |
-| 👮 **可视化协管** | 重构协管管理逻辑，列表直接显示管理员 ID，支持精准删除与添加，权限管理更透明 |
-| ⚡ **CRM 增强** | 支持通过回复 `/clear` 快速撤销用户备注，管理更灵活 |
-| 🧠 **智能维护** | 保留数据库自动初始化、单人单卡聚合、双向状态同步等经典特性 |
+- **双向话题客服**：每位用户自动对应一个 Forum Topic，管理员直接回复即可转达
+- **默认零密钥验证**：默认仅开启问答验证，开箱即用；Turnstile / reCAPTCHA 密钥按需选配，支持面板一键切换
+- **可视化控制面板**：欢迎语、关键词回复、屏蔽词、消息类型过滤、协管、备份群、营业状态
+- **CRM 与聚合收件箱**：资料卡备注（`/clear` 清除）、未读消息单卡聚合、黑名单话题联动、置顶资料卡
+- **安全加固**：Webhook `secret_token` 强制校验、Mini App `initData` 验签、跨站与越权回调防护、正则 ReDoS 缓解、幂等去重与限流
 
 ---
 
-## 🧰 核心功能详解
+## 🚀 方式一：Deploy to Cloudflare 一键部署（推荐）
 
-### 1. 🛡️ 多维安全验证系统（核心升级）
-- **三模态一键切换**：在控制面板中随时切换 Cloudflare/Google Recaptcha/关闭验证模式，无需重新部署
-- **独立问答验证**：即使关闭人机验证码，也能单独开启“数学题”或“自定义问答”拦截基础脚本攻击
-- **组合防御**：支持“验证码 + 问答”双重验证，只有全部通过后用户才能发送消息
+点顶部 **Deploy to Cloudflare** 按钮，Cloudflare 会自动完成：
 
-### 2. 👮 协管权限系统（优化）
-- **权限下放**：主管理员可添加多名协管员，拥有回复消息、查看面板、管理黑名单权限
-- **可视化管理**：在协管面板直观展示所有协管的 Telegram ID，点击 ID 一键删除，告别盲猜
+1. 在你的 GitHub 账号下克隆出一个新仓库；
+2. **自动创建并绑定 D1 数据库**（绑定名固定为 `TG_BOT_DB`，部署按钮会自动替换占位 `database_id`）；
+3. 在部署配置页提示你填写变量；
+4. 执行数据库迁移（`wrangler d1 migrations apply TG_BOT_DB --remote`）并部署 Worker；
+5. 接入 **Workers Builds**：以后你往这个仓库 `git push`，就会自动构建并上线。
 
-### 3. 📨 双向消息中继
-- **自动话题**：每个用户的私聊消息自动在管理员群组创建独立话题（Topic）
-- **无感回复**：管理员在话题内直接回复，机器人自动转发给用户；用户回复自动转入对应话题
+### 第 1 步：在部署页面填写配置
 
-### 4. 📇 CRM 客户管理系统
-- **智能备注**：管理员点击资料卡 ✏️ 按钮为用户打标签
-- **新特性**：备注模式下回复 `/clear` 可直接删除当前备注
-- **全局同步**：修改备注后，该用户所有历史资料卡（话题顶部、通知消息）自动同步更新
-- **资料卡追踪**：话题顶部始终置顶最新用户资料卡（含 ID、用户名、注册时间及备注）
+部署页面只需要填写 **2 个 Secret**（外加可选的仓库名 / Worker 名 / D1 名）：
 
-### 5. 📥 聚合收件箱 (One Card Policy)
-- **防刷屏机制**：无论用户发送多少消息，“🔔 未读消息”话题中每个用户只保留一张最新通知卡片
-- **阅后即焚**：点击 ✅ 已阅/删除，卡片即刻消失并重置通知冷却时间
-- **一键直达**：通知卡片包含跳转按钮，点击直达用户专属聊天话题
+| 字段 | 必填 | 说明 |
+|---|---|---|
+| `BOT_TOKEN` | ✅ 必填 | 找 [@BotFather](https://t.me/BotFather) 用 `/newbot` 创建的机器人 Token |
+| `ADMIN_IDS` | ✅ 必填 | 你自己的 Telegram **数字用户 ID**（主管理员）。可用 [@userinfobot](https://t.me/userinfobot) 查询；多个主管理员用英文逗号分隔 |
 
-### 6. 🚫 黑名单隔离系统
-- **双向同步**：手动屏蔽或触发关键词自动封禁后，在“🚫 黑名单”话题生成卡片
-- **一键解封**：在个人话题或黑名单话题点击解封，状态双向同步，黑名单卡片自动销毁
-- **自助重置**：被封禁用户发送 `/start` 可触发重置流程，重新进行验证
+管理群 ID **不需要在部署时填写**，第 3 步在群里发一条 `/bind` 命令即可自动绑定。仓库 `wrangler.json` 开启了 `keep_vars: true`，也不会在后续部署时误删你在 Cloudflare 控制台手动添加的其他明文变量。
 
-### 7. 🌙 营业状态管理
-- **一键切换**：在面板中切换“营业中”或“休息中”
-- **自动回复**：休息模式下用户发消息收到预设忙碌提示（内置防抖机制避免重复打扰）
+**不需要再填的变量：**
+
+- `WORKER_URL`：自动从访问请求或 Webhook 信息推导；只有绑定特殊子路径自定义域名时才需要手动覆盖。
+- `TELEGRAM_WEBHOOK_SECRET`：未手动指定时，自动由 `BOT_TOKEN` 经 HMAC-SHA256 派生（64 位 hex，符合 Telegram 字符规范）。
+- `TURNSTILE_SITE_KEY` / `TURNSTILE_SECRET_KEY` / `RECAPTCHA_*`：默认不开启第三方人机验证码，无需提前准备。
+
+### 第 2 步：打开初始化页，一键绑定 Webhook
+
+部署完成后，打开 Cloudflare 给出的 Worker 地址（例如 `https://tg-chat-bot-d1.xxx.workers.dev`）：
+
+1. 点击首页的 **进入初始化 / 体检页面**（或直接访问 `/setup`）；
+2. 点击 **一键初始化 / 修复**。
+
+页面会自动完成并逐项展示结果：
+
+- D1 表结构检查与初始化；
+- `BOT_TOKEN` 有效性验证（`getMe`）；
+- 自动 `setWebhook` 到 `https://你的域名/webhook`，带上派生的 `secret_token` 和所需 `allowed_updates`；
+- Bot 命令菜单注册；
+- 管理群类型 / 话题开关 / Bot 权限检查（未设置群 ID 时给出 `/bind` 提示）。
+
+> 安全设计：接口不接受浏览器传入的外部 Webhook 地址，只绑定到当前 Worker 自身域名；同时校验同源 `Origin`、CSRF Token 与 IP 频率限制。首次初始化成功后，网页进入保护模式，之后只接受主管理员私聊 `/web` 获取的专属链接（或你自行设置的 `SETUP_TOKEN`）。
+
+### 第 3 步：在 Telegram 里绑定管理群（免查 `-100` 群 ID）
+
+1. 把你的机器人拉进一个**已开启「话题 / Topics」的超级群组**，并设为群管理员（勾选「管理话题」，建议也允许置顶和删除消息）；
+2. 在该群里发送：
+
+   ```text
+   /bind@你的机器人用户名
+   ```
+
+只有 `ADMIN_IDS` 中的**主管理员**才能执行绑定（不会响应编辑消息重复触发，也不会把命令误转发给客户）。绑定成功后会收到确认消息。
+
+> 如果你已在 Cloudflare 控制台手动设置了 `ADMIN_GROUP_ID` 环境变量，可以跳过这一步；也可以在群里执行 `/bind` 换绑到新群。**换绑群时会自动重置未读/黑名单聚合话题，并把老用户的 `topic_id` 清空，使老用户下次发言在新群自动新建话题（旧群历史话题保留不删除）。**
+
+### 第 4 步：开始使用
+
+私聊你的机器人发送 `/start`，主管理员即可打开控制面板。
 
 ---
 
-## 🛠️ 部署指南（保姆级教程）
+## 🤖 管理命令与日常运维
 
-> **📺 视频教程**：[点击访问部署视频教程](https://t.me/yinhai_notify/371?comment=136740)
+| 入口 | 命令 / 操作 | 权限 | 作用 |
+|---|---|---|---|
+| 群内 | `/bind@机器人用户名` | 主管理员 | 绑定或换绑当前话题超级群为管理群 |
+| 私聊 | `/start` | 主管理员 | 打开控制面板（自动清理残留输入状态） |
+| 私聊 | `/doctor` | 主管理员 | **只读体检**：检查 D1、Token、群权限、验证码密钥、Webhook 地址，可点按钮一键修复 |
+| 私聊 | `/setup` | 主管理员 | **直接执行初始化 / 修复 Webhook** 并输出体检报告（收不到消息时最先试这个） |
+| 私聊 | `/web` | 主管理员 | 获取带专属密钥的网页体检链接（首次初始化后网页受保护，凭此链接进入） |
+| 私聊 | `/reset <用户ID>` | 主管理员 | 强制某用户重新进行验证 |
+| 私聊 / 群 | `/help` | 协管及以上 | 查看帮助 |
 
-### 📋 准备工作
-1. [Cloudflare 账号](https://dash.cloudflare.com/)
-2. Telegram Bot Token（通过 [@BotFather](https://t.me/BotFather) 获取）
-3. Telegram 管理员群组 ID（必须是**开启话题功能的超级群组**，ID 以 `-100` 开头，通过 [@raw_data_bot](https://t.me/raw_data_bot) 获取）
-4. 管理员 ID（你自己的 TG ID，通过 [@raw_data_bot](https://t.me/raw_data_bot) 获取）
+也可以在控制面板里点击 **🩺 系统体检** 直接查看体检结果或触发 Webhook 修复。
 
-> 💡 **升级超级群组技巧**（不公开群组方法）：
-> 1. 将群组的 **新成员是否可见消息记录** 设置为 **可见**
-> 2. 在 **管理员权限** 中细分权限，关闭 bot 用不上的权限
+### 健康检查端点
+
+- `GET /healthz`：轻量检查 D1 连接、表是否存在、`BOT_TOKEN` 与 `ADMIN_IDS` 是否设置。就绪返回 `200`，未就绪返回 `503`。
+- `GET /setup`：网页初始化与体检界面。
 
 ---
 
-### 步骤一：创建 D1 数据库
-1. 登录 [Cloudflare Dashboard](https://dash.cloudflare.com/)
-2. 导航至 **存储和数据库 → D1 数据库**
-3. 点击 **创建数据库**，命名为 `tg-bot-db`（或自定义名称）
-4. **无需**进行其他操作（代码会自动建表）
+## 🔐 选配：开启 Turnstile 或 Google reCAPTCHA
 
-### 步骤二：创建 Worker
-1. 进入 **Workers 和 Pages → 创建 Worker**
-2. 命名 Worker（例如 `tg-contact-bot`）→ 点击 **部署**
-3. 点击 **编辑代码**
-4. **全量覆盖**：删除所有默认代码，将 [`worker.js`](https://github.com/your-repo/telegram-cf-worker/blob/main/worker.js) 的完整代码粘贴进去
-5. **点击部署**，进行下一步配置
+默认配置是 `enable_verify=false`、`enable_qa_verify=true`（只问答题）。如果要开启人机验证码：
 
-### 步骤三：绑定 D1 数据库
-1. 在代码编辑页面左侧/上方找到 **设置 (Settings) 或 绑定 (Bindings)**
-2. 添加 D1 数据库绑定：
-   - **变量名称 (Variable Name)**：`TG_BOT_DB`（必须严格匹配大小写）
-   - **数据库**：选择步骤一创建的数据库
-3. 保存设置
+### Cloudflare Turnstile（推荐）
 
-### 步骤四：配置 Turnstile 验证
-1. 在 Cloudflare 侧边栏选择 **Turnstile → 添加站点**
-2. 填写配置：
-   - **站点名称**：任意（如 `tg-bot-verification`）
-   - **域**：填写 Worker 域名（例如 `your-worker.your-subdomain.workers.dev` 或 `workers.dev`）
-   - **模式**：选择 **托管 (Managed)**
-3. 创建后复制 **站点密钥 (Site Key)** 和 **密钥 (Secret Key)** 备用
+1. Cloudflare 控制台 → **Turnstile → Add site**；
+2. Hostname 填你的 Worker 域名（如 `xxx.workers.dev` 或你的自定义域名），模式选 **Managed**；
+3. 在 Worker → **Settings → Variables and Secrets** 添加两个 Secret：
+   - `TURNSTILE_SITE_KEY`
+   - `TURNSTILE_SECRET_KEY`
 
-### 步骤五：配置环境变量
-在 Worker 的 **设置 → 变量** 中，添加以下 **9 个必备变量**：
+### Google reCAPTCHA v2
 
-| 变量名称 | 示例值 | 说明 |
-|----------|--------|------|
-| `BOT_TOKEN` | `12345:AAH...` | 你的 Bot Token |
-| `ADMIN_IDS` | `123456,789012` | 管理员ID（多人用英文逗号分隔，**无空格**） |
-| `ADMIN_GROUP_ID` | `-100123456789` | 开启话题的超级群组 ID |
-| `WORKER_URL` | `https://xxx.workers.dev` | Worker 完整访问链接（**不带末尾斜杠**） |
-| `TURNSTILE_SITE_KEY` | `0x4AAAA...` | 步骤四获取的 Turnstile 站点密钥 |
-| `TURNSTILE_SECRET_KEY` | `0x4AAAA...` | 步骤四获取的 Turnstile 密钥 |
-| `RECAPTCHA_SITE_KEY` | `6LAAAAABBCCDDBGHYDD_cDmgjUtEbpF` | [Google reCAPTCHA v2](https://www.google.com/recaptcha/admin) 站点密钥 |
-| `RECAPTCHA_SECRET_KEY` | `6LAAAAABDDCCFGTTH-AIMK6z-H4aE` | [Google reCAPTCHA v2](https://www.google.com/recaptcha/admin) 密钥 |
-| `TELEGRAM_WEBHOOK_SECRET` | `mRD0p7...` | 生成随机字符即可 |
+1. 在 [Google reCAPTCHA Admin](https://www.google.com/recaptcha/admin) 创建 **reCAPTCHA v2 Checkbox**；
+2. 域名白名单加入 Worker 的域名；
+3. 添加 Secrets：
+   - `RECAPTCHA_SITE_KEY`
+   - `RECAPTCHA_SECRET_KEY`
 
-> ⚠️ **重要**：  
-> - Google reCAPTCHA 需自行在 [Google reCAPTCHA Admin Console](https://www.google.com/recaptcha/admin) 创建（选择 **v2 Checkbox** 类型）
-> - 所有变量值**不要包含空格或引号**
-> - 点击 **部署 (Deploy)** 使代码和配置生效
+添加完 Secret 后，在 Telegram 私聊机器人：**`/start` → 基础 → 点击「验证码模式」**。
 
-### 步骤六：设置 Webhook
-在浏览器地址栏输入以下 URL 并回车（替换 `<你的BOT_TOKEN>` 和 `<你的WORKER_URL>` 和 `<你的TELEGRAM_WEBHOOK_SECRET>`）：
+面板**只会在「已配置完整密钥的模式」与「关闭」之间轮换**，不会再误切到缺密钥的模式。若你通过其他方式强行开启了缺密钥的验证码，机器人也**不会静默放行未验证用户**，而会通知主管理员去修复配置（用 `/doctor` 可快速定位）。
+
+---
+
+## 💻 方式二：本地一条命令交互式部署
+
+适合想在自己电脑上完成全部部署、或想不用 GitHub 直接托管部署的人。
+
+准备：安装 **Node.js 20 或更高版本**（推荐 22+）。
+
 ```bash
-https://api.telegram.org/bot<你的BOT_TOKEN>/setWebhook?url=<你的WORKER_URL>/&secret_token=<你的TELEGRAM_WEBHOOK_SECRET>
+git clone https://github.com/huliyoudiangou/TG_Chat_Bot-D1.git
+cd TG_Chat_Bot-D1
+npm install
+npm run setup
 ```
-✅ **成功响应**：
-```json
-{"ok":true,"result":true,"description":"Webhook was set"}
+
+交互式向导会自动：
+
+1. 检查 Cloudflare 登录（未登录自动弹出浏览器 OAuth 授权）；
+2. 询问 Worker 名称、D1 名称、`BOT_TOKEN`、`ADMIN_IDS`、可选 `ADMIN_GROUP_ID`；
+3. 自动创建或复用同名 D1，把真实 `database_id` 写入 `wrangler.json`；
+4. 执行远程 D1 migrations；
+5. 使用临时 `--secrets-file` 一次性部署代码与 Secrets（文件用完立即删除，不会写入仓库）；
+6. 自动调用 Telegram `setWebhook`（若本机网络访问不了 Telegram，会自动改调云端的 `/setup` 接口完成绑定）；
+7. 打印 Worker 地址、健康检查地址和机器人私聊链接。
+
+之后更新代码只需在本地运行：
+
+```bash
+npm run deploy
+```
+
+> ⚠️ **注意**：仓库自带的 `wrangler.json` 里 `database_id` 是全零占位值，专门供 Deploy 按钮自动替换。**不要在不改配置的情况下直接执行 `npm run deploy` / `wrangler deploy`**——本地部署请先运行一次 `npm run setup` 写入真实 D1 ID，或在 `wrangler.json` 手动填入已存在的 `database_id`。
+
+也可以纯手动执行 Wrangler（先改好 `wrangler.json` 的 `database_id` 和 `BOT_TOKEN` 等 Secrets）：
+
+```bash
+npx wrangler secret put BOT_TOKEN
+npx wrangler secret put ADMIN_IDS
+npm run deploy
 ```
 
 ---
 
-## ❓ 常见问题解答
+## 🔄 从旧版（v3.x 手工粘贴版）升级
 
-| 问题现象 | 可能原因 | 解决方案 |
-|----------|----------|----------|
-| `[说明1] 系统忙，请稍后再试` | 1. 机器人未获得足够权限<br>2. 群组ID错误<br>3. 群组未升级为超级群组<br>4. 未开启话题功能 | 1. 检查群组是否为超级群组<br>2. 确认群组设置中 **开启话题**<br>3. 通过 [@raw_data_bot](https://t.me/raw_data_bot) 检查群组状态 |
-| `[说明2] 私聊BOT/start无反应` | `BOT_TOKEN` 配置错误 | 1. 重新从 @BotFather 获取 Token<br>2. 检查环境变量是否有拼写错误<br>3. 重新设置 webhook |
-| `[说明3] 回复消息无反应` | `ADMIN_IDS` 配置错误 | 1. 通过 [@raw_data_bot](https://t.me/raw_data_bot) 确认你的 TG ID<br>2. 检查环境变量中 ID 是否正确且无空格 |
-| `[说明4] 点击配置菜单出现ERROR` | D1 数据库未绑定或变量名错误 | 1. 检查绑定变量名是否为 `TG_BOT_DB`（大小写敏感）<br>2. 确认数据库已正确创建 |
-| `[说明5] 点击配置菜单无反应` | D1 数据库配置错误 | 1. 重新绑定数据库<br>2. 检查 Worker 代码是否包含最新 D1 初始化逻辑 |
+升级**不会清空 D1 里的用户、备注、话题 ID 或面板配置**：
+
+- 表结构迁移使用 `CREATE TABLE IF NOT EXISTS` / `CREATE INDEX IF NOT EXISTS`；
+- 运行时 `ensureDatabase` 对每个 isolate 只做一次结构兜底，会检查并补齐旧库缺失的 `topic_creating`、`topic_create_ts` 列；
+- 默认开启的问答验证不会覆盖数据库 `config` 表里已有的 `enable_verify` / `captcha_mode` 设置。
+
+详细步骤与回滚方法见 [UPGRADE.md](UPGRADE.md)。最省事的方式是：
+
+1. 用 `npm run setup` 时把 **Worker 名称填成你原来的 Worker 名**、**D1 名称填成原来的 D1 名**（脚本会复用同名数据库并覆盖原 Worker 代码），`ADMIN_GROUP_ID` 填原来的群 ID；
+2. 部署结束后打开 `https://原Worker域名/setup` 点一次 **一键初始化 / 修复**（会自动重绑到 `/webhook` 并设置匹配的 `secret_token`）。
+
+升级前建议先做一次 D1 备份：
+
+```bash
+npx wrangler d1 export TG_BOT_DB --remote --output backup.sql
+```
 
 ---
 
-## 📜 许可证
-本项目采用 [MIT 许可证](LICENSE) - 详情请参阅 LICENSE 文件
+## 📝 可选环境变量完整参考
+
+业务面板里的设置（存在 D1 `config` 表）优先级高于同名环境变量；`ADMIN_IDS` 只来自环境变量。配置优先级：**D1 `config` 值 → 环境变量 → 代码默认值**。
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `BOT_TOKEN` | 无（必填） | Telegram Bot Token |
+| `ADMIN_IDS` | 无（必填） | 主管理员 ID，逗号分隔；决定谁能 `/start` 开面板、`/bind`、`/doctor` |
+| `ADMIN_GROUP_ID` | `""` | 初始管理群 ID；被群内 `/bind` 写入 D1 的绑定覆盖 |
+| `WORKER_URL` | 自动推导 | 自定义公网 Base URL（不带末尾斜杠）；特殊反向代理或子路径场景才需要 |
+| `TELEGRAM_WEBHOOK_SECRET` | 自动 HMAC 派生 | 自定义 Telegram `secret_token`（只能用 `A-Za-z0-9_-`，1–256 位）；改后需重新运行 `/setup` 或网页初始化同步给 Telegram |
+| `SETUP_TOKEN` | 不设置 | 可选额外口令。设置后网页初始化/体检 API 必须提供此口令 |
+| `ENABLE_VERIFY` | `"false"` | 首次初始化时数据库尚无配置行的默认值；建议在面板里改 |
+| `ENABLE_QA_VERIFY` | `"true"` | 问答验证默认开关（同上，面板修改后存 D1） |
+| `CAPTCHA_MODE` | `"turnstile"` | 可选 `turnstile` 或 `recaptcha` |
+| `TURNSTILE_SITE_KEY` / `TURNSTILE_SECRET_KEY` | 空 | Turnstile 密钥对（必须成对） |
+| `RECAPTCHA_SITE_KEY` / `RECAPTCHA_SECRET_KEY` | 空 | reCAPTCHA v2 密钥对（必须成对） |
+
+常用欢迎语、问答题目/答案、屏蔽词等都在 Telegram 控制面板修改，无需改环境变量。
 
 ---
 
-> **💡 提示**：部署完成后，向机器人发送 `/start` 即可体验完整功能！  
-> 遇到问题？请在 [Issues](https://github.com/huliyoudiangou/TG_Chat_Bot-D1/issues) 提交详细日志，我们将快速响应！  
+## 🗂️ 重构后的项目结构
 
-**🌟 给项目一个 Star 吧！您的支持是我们持续更新的动力！**  
-[![GitHub stars](https://img.shields.io/github/stars/your-repo/telegram-cf-worker?style=social)](https://github.com/huliyoudiangou/TG_Chat_Bot-D1)
+```text
+.
+├── src/
+│   ├── index.js        # Worker 入口（fetch / scheduled）、路由、幂等认领与失败释放
+│   ├── config.js       # 默认配置、限流/话题锁常量、isolate 缓存与本地锁
+│   ├── db.js           # D1 封装、配置缓存、单飞 schema 兜底、用户与限流、定时清理
+│   ├── telegram.js     # Telegram API 重试退避、Webhook 密钥派生、setWebhook、initData 验签
+│   ├── auth.js         # 主管理员 / 协管集合与权限判断
+│   ├── setup.js        # /setup 网页、CSRF 与专属 key、体检、自动 Webhook 初始化、/healthz
+│   ├── verify.js       # Mini App 验证页与 /submit_token、问答验证
+│   ├── relay.js        # 话题创建锁、消息转发/自愈重试、资料卡、未读聚合、黑名单、备份
+│   ├── admin.js        # 控制面板、回调鉴权、管理员回复中继、备注状态机
+│   └── bot.js          # update 分发、/bind /doctor /setup /web 等命令与私聊状态机
+├── migrations/
+│   └── 0001_init.sql   # 版本化 D1 初始迁移
+├── scripts/
+│   └── setup-local.mjs # 跨平台交互式本地部署脚本
+├── test/               # node:sqlite 单元测试 + Miniflare(workerd/D1) 端到端测试
+├── legacy/             # 归档的旧版 v3.70 单文件代码，便于对照
+├── wrangler.json       # Workers Builds / Deploy 按钮 / Wrangler 共用配置
+└── .dev.vars.example   # Deploy 按钮读取它来提示必填 Secrets
+```
+
+### 本次一并修掉的旧版隐患
+
+- **不再每次请求跑一遍全量建表**：旧版每个请求都 `ctx.waitUntil(dbInit)`，新版按 isolate 单飞初始化一次，正式环境由部署脚本执行 D1 migrations。
+- **不再提前标记已处理然后秒回 200 丢消息**：改为处理完成后再返回 200；异常时删除 `processed_updates` 占位并返回 500 让 Telegram 重推，同时释放话题失败锁。验证码已发出的非关键副作用（reaction、收件箱卡片）不会导致重复转发。
+- **查询 SQL 报错不再被当成“新用户”**：`sql()` 出错直接抛出进入重试流程，不再返回 `null` 触发假新用户逻辑。
+- **防呆与安全补丁**：
+  - 群回调 `inbox:del`、`note:set` 等按钮补齐管理员鉴权和 `answerCallbackQuery`；
+  - 清理配置状态统一走 `setCfg` / `deleteCfg` 主动失效缓存（旧版裸 `DELETE` 后 60 秒内可能继续读到旧状态）；
+  - `admin_state` 写入/删除及时清缓存，`/start` 自动清理残留表单输入状态；
+  - 验证开启但缺密钥或缺 HTTPS 地址时，不再静默把用户标记为已验证；
+  - Turnstile Token 校验通过后再消费 nonce，避免第三方接口临时抖动白白作废 nonce；
+  - 拆分了“待答问题”与“已通过人机验证待答问题”标记，中途开启验证码后旧的待答用户不能靠答题直接绕过；
+  - 用户编辑历史私聊消息同样执行封禁、验证状态、限流和屏蔽词检查，堵住 `edited_message` 风控绕过；
+  - `/verify` 对 `nonce` 做严格字符白名单 + 安全 JS 编码 + 脚本 nonce CSP，杜绝反射型 XSS；
+  - 自定义问答按纯文本发送，含未闭合 HTML 标签的欢迎语自动降级纯文本，避免 Telegram `can't parse entities` 造成死循环重试；
+  - 初始化失败不写入 `setup_initialized`，不会把部署者自己锁在网页重试门外；体检页里的网页按钮自动携带专属管理 key；
+  - 屏蔽词删除回调改用列表索引，超长中文规则不会让 `callback_data` 超过 Telegram 64 字节上限；
+  - 分散概率 `now % N` 清理改为 Cloudflare Cron Trigger（每小时一次）+ D1 原子抢锁兜底；
+  - 本地防重锁改用带过期时间的 `Map`，不再依赖游离 `setTimeout`。
+
+---
+
+## ✅ 本地开发与测试
+
+```bash
+npm install
+
+# 单元测试 + 基于真实 workerd 与 D1 的端到端测试（出站 Telegram API 已 Mock）
+npm test
+
+# 生成可直接粘贴到 Cloudflare 网页编辑器的单文件 bundle：dist/worker.js
+npm run build
+
+# 本地开发（另起终端，可用 .dev.vars 放置本地变量）
+npm run db:migrations:apply:local
+npm run dev
+
+# Wrangler 打包与配置干跑检查（不实际上传）
+npx wrangler deploy --dry-run
+```
+
+如果仍想用最原始的“网页里粘贴代码”方式：执行 `npm run build`，把生成的 **`dist/worker.js`**（不是根目录的 `TG_Chat_Bot-D1.js` 兼容入口）完整粘贴进去，绑定 `TG_BOT_DB` 并设置 `BOT_TOKEN`、`ADMIN_IDS` Secrets，然后访问 `https://你的域名/setup` 一键初始化即可。注意手动粘贴不会自动注册 Cron，建议改用一键部署或 `npm run setup`。
+
+---
+
+## ❓ 常见问题
+
+| 现象 | 排查与解决 |
+|---|---|
+| 私聊 `/start` 没反应 | 在浏览器打开 `https://你的Worker域名/setup`，点一次 **一键初始化 / 修复**；若机器人本来还能收到部分消息，直接在私聊发 `/setup` 重绑 Webhook。也可以查 Cloudflare Workers Logs 看 `Forbidden`（secret 不匹配）或 `BOT_TOKEN` 报错 |
+| `/start` 提示 Forbidden 或状态 403 | 升级后旧 Webhook 带的还是老 secret。访问 `/setup` 点 **一键初始化 / 修复**，或已有通道时私聊发 `/setup` |
+| 在群里发 `/bind` 没反应 | ① 必须用 `ADMIN_IDS` 里的主管理员账号发；② 建议发 `/bind@你的机器人用户名`（带机器人用户名可在 Bot 隐私模式下必达）；③ 确认发的是新消息而非编辑旧消息 |
+| `/bind` 提示不能绑定 | 按提示把群升级为超级群、开启「话题 Topics」、把 Bot 设为管理员并勾选「管理话题」后重发 `/bind` |
+| 点菜单/按钮报错或无权 | 控制面板修改仅主管理员可用；协管可以回复话题、屏蔽、备注。确认你的 ID 在 `ADMIN_IDS` 内且没有多余字符 |
+| 换了管理群后老用户消息去了旧群 | v4 的 `/bind` 换绑会自动清空老用户 `topic_id`，让他们下次发言在新群建话题。若手动在 D1 改的 `admin_group_id` 则不会自动清理，请走 `/bind` 或在面板「管理群」操作 |
+| 想开验证码但切不过去 | 先把对应的两个 `*_SITE_KEY` / `*_SECRET_KEY` 添加到 Worker Secrets，再回面板点「验证码模式」。面板只轮换已配好密钥的模式 |
+| 人机验证页提示域名不合法 | 到 Turnstile / reCAPTCHA 后台把当前访问 `/verify` 的域名（Worker 域名或自定义域名）加入允许列表 |
+
+---
+
+## 许可证与致谢
+
+- 许可证：[MIT](LICENSE)
+- 原始项目：[moistrr/TGbot-D1](https://github.com/moistrr/TGbot-D1)
+- 二开版本：[huliyoudiangou/TG_Chat_Bot-D1](https://github.com/huliyoudiangou/TG_Chat_Bot-D1)

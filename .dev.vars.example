@@ -1,0 +1,8 @@
+# Cloudflare Deploy 按钮会读取本文件，在部署页面提示你填写下面两项为 Secrets。
+# 部署完成后本地调试可复制为 .dev.vars（注意 .dev.vars 不要提交到 Git）。
+
+# 必填：从 @BotFather 获取的机器人 Token
+BOT_TOKEN=
+
+# 必填：主管理员的 Telegram 数字用户 ID（多人用英文逗号分隔，不要空格）
+ADMIN_IDS=

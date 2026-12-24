@@ -1,0 +1,51 @@
+{
+  "name": "tg-chat-bot-d1",
+  "version": "4.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Telegram 双向客服机器人（Cloudflare Workers + D1）——支持一键部署与自动初始化",
+  "cloudflare": {
+    "label": "Telegram 双向客服机器人 (Workers + D1)",
+    "products": ["Workers", "D1"],
+    "bindings": {
+      "BOT_TOKEN": {
+        "description": "必填。在 [@BotFather](https://t.me/BotFather) 通过 `/newbot` 获取的 Token。"
+      },
+      "ADMIN_IDS": {
+        "description": "必填。主管理员的 Telegram 数字 ID（多个用英文逗号分隔，例如 `123456789,987654321`）。可用 [@userinfobot](https://t.me/userinfobot) 查询。"
+      },
+      "ADMIN_GROUP_ID": {
+        "description": "可选。管理群 `-100` 开头 ID；留空即可，部署后把 Bot 拉进开启话题的超级群发送 `/bind@机器人用户名` 自动绑定。"
+      },
+      "TURNSTILE_SITE_KEY": {
+        "description": "可选。只有开启 Cloudflare Turnstile 人机验证时才需要，需与 TURNSTILE_SECRET_KEY 配对。"
+      },
+      "TURNSTILE_SECRET_KEY": {
+        "description": "可选。Cloudflare Turnstile 密钥。"
+      },
+      "RECAPTCHA_SITE_KEY": {
+        "description": "可选。只有开启 Google reCAPTCHA v2 时才需要。"
+      },
+      "RECAPTCHA_SECRET_KEY": {
+        "description": "可选。Google reCAPTCHA v2 密钥。"
+      }
+    }
+  },
+  "scripts": {
+    "dev": "wrangler dev",
+    "build": "esbuild src/index.js --bundle --format=esm --platform=browser --target=es2022 --outfile=dist/worker.js",
+    "test": "npm run build && node --test --test-concurrency=1 test/*.test.js",
+    "check": "npm test",
+    "db:migrations:apply": "wrangler d1 migrations apply TG_BOT_DB --remote",
+    "db:migrations:apply:local": "wrangler d1 migrations apply TG_BOT_DB --local",
+    "deploy": "npm run db:migrations:apply && wrangler deploy",
+    "setup": "node scripts/setup-local.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "wrangler": "^4.177.0"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

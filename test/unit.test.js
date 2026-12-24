@@ -1,0 +1,200 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
+import {
+  deleteCfg,
+  ensureDatabase,
+  getAdminGroupId,
+  getCfg,
+  resetDbInitForTests,
+  runMaintenance,
+  setCfg,
+  sql,
+  tryRun
+} from "../src/db.js";
+import { resetRuntimeCaches } from "../src/config.js";
+import { api, verifyTelegramInitData } from "../src/telegram.js";
+import { getUMeta, normalizeBaseUrl, safeRegexTest } from "../src/utils.js";
+import { deriveSecretHex, extractWorkersDevUrl, parseDotenv } from "../scripts/setup-local.mjs";
+
+function makeEnv() {
+  resetDbInitForTests();
+  resetRuntimeCaches();
+  const raw = new DatabaseSync(":memory:");
+  const allSql = [];
+  const wrapStmt = (q, args = []) => ({
+    async run() {
+      const r = raw.prepare(q).run(...args);
+      return { meta: { changes: Number(r.changes || 0), last_row_id: Number(r.lastInsertRowid || 0) }, results: [] };
+    },
+    async all() {
+      return { results: raw.prepare(q).all(...args).map(r => ({ ...r })) };
+    },
+    async first() {
+      const r = raw.prepare(q).get(...args);
+      return r ? { ...r } : null;
+    }
+  });
+
+  const binding = {
+    prepare(q) {
+      allSql.push(q.trim());
+      return {
+        ...wrapStmt(q, []),
+        bind: (...args) => wrapStmt(q, args)
+      };
+    },
+    async batch(stmts) {
+      raw.exec("BEGIN");
+      try {
+        const out = [];
+        for (const s of stmts) out.push(await s.run());
+        raw.exec("COMMIT");
+        return out;
+      } catch (e) {
+        raw.exec("ROLLBACK");
+        throw e;
+      }
+    }
+  };
+  return { TG_BOT_DB: binding, ADMIN_IDS: "111", _raw: raw, _allSql: allSql };
+}
+
+function makeInitData(token, user, authDate = Math.floor(Date.now() / 1000)) {
+  const params = new URLSearchParams({
+    auth_date: String(authDate),
+    query_id: "AAEtest",
+    user: JSON.stringify(user)
+  });
+  const entries = [...params.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+  const dataCheck = entries.map(([k, v]) => `${k}=${v}`).join("\n");
+  const secret = crypto.createHmac("sha256", "WebAppData").update(token).digest();
+  const hash = crypto.createHmac("sha256", secret).update(dataCheck).digest("hex");
+  params.set("hash", hash);
+  return params.toString();
+}
+
+test("配置缓存：未设置的键也命中缓存、setCfg/deleteCfg 立即失效并在 D1 与 env 间正确回退", async () => {
+  resetRuntimeCaches();
+  const env = makeEnv();
+  await ensureDatabase(env);
+  env._allSql.length = 0;
+
+  assert.equal(await getCfg("admin_group_id", env), "");
+  await getCfg("admin_group_id", env);
+  await getCfg("admin_group_id", env);
+  assert.equal(env._allSql.filter(q => q.startsWith("SELECT * FROM config")).length, 1);
+
+  env.ADMIN_GROUP_ID = "-100111";
+  assert.equal(await getAdminGroupId(env), "-100111");
+  await setCfg("admin_group_id", "-100222", env);
+  assert.equal(await getAdminGroupId(env), "-100222");
+  await deleteCfg("admin_group_id", env);
+  assert.equal(await getAdminGroupId(env), "-100111");
+  env._raw.close();
+});
+
+test("SQL 层：查询异常不再被伪装成新用户，tryRun 仅用于显式容错", async () => {
+  const env = makeEnv();
+  await ensureDatabase(env);
+  env._raw.close();
+  await assert.rejects(sql(env, "SELECT * FROM users WHERE user_id = ?", ["1"], "first"), /SQL|no such table|closed|database/i);
+  const r = await tryRun(env, "DELETE FROM users WHERE user_id='1'");
+  assert.equal(r, null);
+});
+
+test("旧库兼容：ensureDatabase 自动补齐缺失列且不丢历史数据", async () => {
+  resetRuntimeCaches();
+  const env = makeEnv();
+  env._raw.exec(`CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT)`);
+  env._raw.exec(`CREATE TABLE users (user_id TEXT PRIMARY KEY, user_state TEXT DEFAULT 'new')`);
+  env._raw.exec(`INSERT INTO users (user_id, user_state) VALUES ('42', 'verified')`);
+  await ensureDatabase(env);
+  const cols = env._raw.prepare("PRAGMA table_info(users)").all().map(r => r.name);
+  assert.ok(cols.includes("topic_creating") && cols.includes("topic_create_ts"));
+  const u = env._raw.prepare("SELECT user_state FROM users WHERE user_id='42'").get();
+  assert.equal(u.user_state, "verified");
+  env._raw.close();
+});
+
+test("Cron 维护清理按 TTL 删除过期数据并保留有效数据", async () => {
+  resetRuntimeCaches();
+  const env = makeEnv();
+  await ensureDatabase(env);
+  const now = Date.now();
+  env._raw.prepare("INSERT INTO processed_updates (update_id, ts) VALUES ('old', ?), ('new', ?)").run(now - 8 * 86400_000, now);
+  env._raw.prepare("INSERT INTO ratelimits (key, ts, count) VALUES ('oldr', ?, 1), ('newr', ?, 1)").run(now - 20 * 60_000, now);
+  env._raw.prepare("INSERT INTO messages (user_id, message_id, text, date) VALUES ('u', 'oldm', 'x', ?), ('u', 'newm', 'y', ?)").run(
+    Math.floor(now / 1000) - 40 * 86400,
+    Math.floor(now / 1000)
+  );
+
+  await runMaintenance(env);
+  assert.equal(env._raw.prepare("SELECT COUNT(*) c FROM processed_updates").get().c, 1);
+  assert.equal(env._raw.prepare("SELECT COUNT(*) c FROM ratelimits").get().c, 1);
+  assert.equal(env._raw.prepare("SELECT COUNT(*) c FROM messages").get().c, 1);
+  env._raw.close();
+});
+
+test("Telegram Mini App initData 验签：正确签名通过、篡改/过期拒绝", async () => {
+  const token = "123456:ABC";
+  const data = makeInitData(token, { id: 987, first_name: "Tester", username: "tester" });
+  const parsed = await verifyTelegramInitData(data, token, 600);
+  assert.equal(parsed.userId, "987");
+  assert.equal(parsed.userObj.username, "tester");
+
+  const tampered = data.replace("query_id=AAEtest", "query_id=evil");
+  await assert.rejects(verifyTelegramInitData(tampered, token, 600), /hash mismatch/);
+
+  const expired = makeInitData(token, { id: 987 }, Math.floor(Date.now() / 1000) - 3600);
+  await assert.rejects(verifyTelegramInitData(expired, token, 600), /expired/);
+});
+
+test("工具函数：HTML 转义、ReDoS 拦截与 Base URL 规范化", () => {
+  const meta = getUMeta({ id: 123, first_name: "<script>" }, { user_info: { note: "<b>x</b>" } }, 1700000000);
+  assert.ok(!meta.card.includes("<script>"));
+  assert.ok(meta.card.includes("&lt;script&gt;"));
+
+  assert.equal(safeRegexTest("(a+)+$", "aaaa"), false);
+  assert.equal(safeRegexTest("a".repeat(300), "aaaa"), false);
+  assert.equal(safeRegexTest("hello", "say HELLO"), true);
+
+  assert.equal(normalizeBaseUrl("https://abc.workers.dev/"), "https://abc.workers.dev");
+  assert.equal(normalizeBaseUrl("not a url"), "");
+});
+
+test("本地部署脚本辅助函数：派生密钥、URL 提取与 dotenv 解析", () => {
+  assert.equal(deriveSecretHex("123456:ABC"), crypto.createHmac("sha256", "123456:ABC").update("tg-chat-bot-d1:webhook-secret:v1").digest("hex"));
+  assert.equal(extractWorkersDevUrl("Deployed to https://tg-bot.my-sub.workers.dev\n"), "https://tg-bot.my-sub.workers.dev");
+  const vars = parseDotenv("# comment\nBOT_TOKEN=abc:123\nADMIN_IDS = 42 \nBROKEN\n");
+  assert.deepEqual(vars, { BOT_TOKEN: "abc:123", ADMIN_IDS: "42" });
+});
+
+test("Telegram 429 退避超过总时长上限后不再被外层 catch 二次快速重试", async () => {
+  const origFetch = globalThis.fetch;
+  const origSetTimeout = globalThis.setTimeout;
+  const delays = [];
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls += 1;
+    return new Response(
+      JSON.stringify({ ok: false, error_code: 429, description: "Too Many Requests", parameters: { retry_after: 30 } }),
+      { status: 429, headers: { "Content-Type": "application/json" } }
+    );
+  };
+  globalThis.setTimeout = (cb, ms) => {
+    delays.push(ms);
+    queueMicrotask(cb);
+    return 0;
+  };
+  try {
+    await assert.rejects(api("123:token", "getMe"), /Too Many Requests/);
+    // 单次等待被夹在 5s，两次共 10s 达到 totalWaitCapMs，随后应立即抛出，不再多睡 200ms 重试
+    assert.equal(calls, 3);
+    assert.deepEqual(delays, [5000, 5000]);
+  } finally {
+    globalThis.fetch = origFetch;
+    globalThis.setTimeout = origSetTimeout;
+  }
+});
