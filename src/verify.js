@@ -114,15 +114,15 @@ export async function handleVerifyPage(url, env) {
   const { siteKey } = await getCaptchaKeys(env, mode);
   if (!siteKey) return new Response("人机验证密钥未配置，请联系管理员在面板中填写验证密钥或切换验证模式。", { status: 400 });
 
-  const qaOn = await getBool("enable_qa_verify", env);
+  const bankOn = await getBool("qa_bank_enabled", env);
   let qaPage = null;
-  if (qaOn) {
+  if (bankOn) {
     qaPage = await preparePageQaForUser(uid, env).catch(e => {
-      console.warn("Prepare page QA failed, fallback to post-captcha QA:", e?.message || e);
+      console.warn("Prepare page QA failed, fallback to captcha-only page:", e?.message || e);
       return null;
     });
   }
-  const effectivePageQa = !!(qaOn && qaPage);
+  const effectivePageQa = !!qaPage;
 
   const scriptNonce = randomHex(16);
   const css = `<style>
@@ -351,13 +351,12 @@ export async function handleTokenSubmit(req, env) {
       }
     }
 
-    // 问答检查（参考 Guard：同一页面一次提交校验；先查答案不消耗人机验证 pass_token）
-    const qaOn = await getBool("enable_qa_verify", env);
-    const usePageQa = qaOn && !!u.user_info?.qa_shown_on_page;
+    // 题库检查（只按页面是否真的展示了题目来决定：qa_shown_on_page 由服务端抽题时设置）
+    const bankOn = await getBool("qa_bank_enabled", env);
+    const usePageQa = !!u.user_info?.qa_shown_on_page;
     if (usePageQa) {
-      const fallbackA = await getCfg("verif_a", env);
       const answerStr = typeof body?.answer === "string" ? body.answer : "";
-      if (!checkSessionAnswer(u, answerStr, fallbackA)) {
+      if (!checkSessionAnswer(u, answerStr, "")) {
         return Response.json(
           { success: false, msg: "答案错误，请重新作答后再点击提交", needCaptchaReset: false },
           { status: 400 }
@@ -402,8 +401,8 @@ export async function handleTokenSubmit(req, env) {
       }
     }
 
-    // 兼容旧缓存页面（打开页面时未带题目）：回退为在 Bot 聊天里继续作答
-    if (qaOn && !usePageQa) {
+    // 兼容旧缓存页面（开启题库但页面未带题目）：回退为在 Bot 聊天里继续抽取题库作答
+    if (bankOn && !usePageQa) {
       if (vOn) await updUser(uid, { user_info: { verify_nonce: "", verify_nonce_ts: 0 } }, env);
       await assignQaQuestion(uid, env, { afterCaptcha: true });
       return Response.json({ success: true });
@@ -450,8 +449,7 @@ export async function handleTokenSubmit(req, env) {
 
 export async function verifyAnswer(id, ans, env) {
   const u = await getUser(id, env);
-  const fallback = await getCfg("verif_a", env);
-  if (checkSessionAnswer(u, ans, fallback)) {
+  if (checkSessionAnswer(u, ans, "")) {
     await updUser(id, { user_state: "verified", user_info: { qa_after_captcha: false, qa_expected: "", qa_options: null, qa_shown_on_page: false } }, env);
     await api(env.BOT_TOKEN, "sendMessage", { chat_id: id, text: "✅ 验证通过！\n请直接发送消息以联系管理员。" });
   } else {

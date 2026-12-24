@@ -371,8 +371,8 @@ test("已验证用户被屏蔽、重置或存在违禁词时，编辑历史私�
   assert.ok(st.calls.some(c => c.method === "sendMessage" && String(c.body.text).includes("无需重置")));
 });
 
-test("欢迎语/问题含 HTML 特殊字符时降级纯文本不陷入 500，长屏蔽词按钮不超过 64 字节且可删除", async t => {
-  const h = await startHarness({ QA_BANK_ENABLED: "false" }); // 此测试专门验证手动默认问题兜底路径
+test("欢迎语/题库问题含特殊字符不触发 HTML 解析错误，长屏蔽词按钮不超过 64 字节且可删除", async t => {
+  const h = await startHarness();
   t.after(() => h.close());
   await h.setup();
 
@@ -383,18 +383,19 @@ test("欢迎语/问题含 HTML 特殊字符时降级纯文本不陷入 500，长
     });
   };
 
-  // 通过面板设置含未闭合标签与裸 & 的欢迎语，再设置含 < 和 & 的自定义问题
+  // 通过面板设置含未闭合标签与裸 & 的欢迎语，再导入一条含 < 和 & 的题库题
   await click(111, "config:edit:welcome_msg", 940001);
   await h.webhook(privateMsg(111, "你好 <b>老板 & <tag", 940002));
-  await click(111, "config:edit:verif_q", 940003);
-  await h.webhook(privateMsg(111, "2 < 3 & 答案填 2？", 940004));
+  await h.webhook(privateMsg(111, "/clear_qa", 940003));
+  await h.webhook(privateMsg(111, '/import_qa [{"q":"特殊题库题 2 < 3 & <tag 答案请填 ok","a":"ok"}]', 940004));
 
   const r = await h.webhook(privateMsg(666, "/start", 940005));
   assert.equal(r.status, 200, "自定义文本不应导致 webhook 500 重试循环");
   let st = await h.mockState();
-  // 欢迎语第一次 HTML 解析失败降级纯文本，随后收到纯文本问题
+  // 欢迎语第一次 HTML 解析失败降级纯文本，随后收到纯文本题库题（特殊字符原样保留）
   assert.ok(st.calls.some(c => c.method === "sendMessage" && Number(c.body.chat_id) === 666 && c.body.text === "你好 <b>老板 & <tag" && !c.body.parse_mode));
-  assert.ok(st.calls.some(c => c.method === "sendMessage" && Number(c.body.chat_id) === 666 && String(c.body.text).includes("2 < 3 & 答案填 2？") && !c.body.parse_mode));
+  assert.ok(st.calls.some(c => c.method === "sendMessage" && Number(c.body.chat_id) === 666 && String(c.body.text).includes("特殊题库题 2 < 3 & <tag") && !c.body.parse_mode));
+  assert.equal((await (await h.db()).prepare("SELECT user_state FROM users WHERE user_id='666'").first()).user_state, "pending_verification");
 
   // 添加 50 个汉字的超长屏蔽词（50*3=150 字节），列表按钮回调仍须 <=64 字节
   await click(111, "config:add:kw", 940006);
@@ -745,14 +746,14 @@ test("内置 50 题库随机抽题会话绑定、导入/预览/清空与清空�
   await answerCurrentQa(h, 701, 980007);
   assert.equal((await d1.prepare("SELECT user_state FROM users WHERE user_id='701'").first()).user_state, "verified");
 
-  // /clear_qa 清空后不再自动重灌，新用户回退到默认问题 1+1=2 不卡死
+  // /clear_qa 清空后不再自动重灌：题库为空时临时放行并私聊提醒管理员补充，不卡死也不再用固定 1+1 题
   await h.webhook(privateMsg(111, "/clear_qa", 980008));
   assert.equal(Number((await d1.prepare("SELECT COUNT(*) AS c FROM question_bank").first()).c), 0);
   await h.webhook(privateMsg(702, "/start", 980009));
-  const u702 = await d1.prepare("SELECT user_info_json FROM users WHERE user_id='702'").first();
-  assert.equal(JSON.parse(u702.user_info_json).qa_expected, "2");
-  await h.webhook(privateMsg(702, "2", 980010));
-  assert.equal((await d1.prepare("SELECT user_state FROM users WHERE user_id='702'").first()).user_state, "verified");
+  const u702 = await d1.prepare("SELECT user_state, user_info_json FROM users WHERE user_id='702'").first();
+  assert.equal(u702.user_state, "verified", "空题库时用户临时放行");
+  st = await h.mockState();
+  assert.ok(st.calls.some(c => Number(c.body.chat_id) === 111 && String(c.body.text).includes("题库当前为空")));
 });
 
 test("通过 .json 文件说明中的 /import_qa 上传题库（getFile + 文件下载解析）", async t => {
@@ -777,4 +778,30 @@ test("通过 .json 文件说明中的 /import_qa 上传题库（getFile + 文件
   const d1 = await h.db();
   const row = await d1.prepare("SELECT answer FROM question_bank WHERE question = ?").bind("文件题库专项：7 乘 7 等于几（只填数字）？").first();
   assert.equal(row.answer, "49");
+});
+
+test("两模块规则：旧 enable_qa_verify=false 不再抑制题库；两个开关全关直接放行；只开题库聊天内答题", async t => {
+  // 1. 在 D1 预先塞入旧的 enable_qa_verify=false（复现用户之前踩坑的状态）
+  const h = await startHarness({ ADMIN_GROUP_ID: "-1001234567890" });
+  t.after(() => h.close());
+  const d1 = await h.db();
+  await d1.exec("CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT); INSERT OR REPLACE INTO config (key, value) VALUES ('enable_qa_verify', 'false');");
+  await h.setup();
+
+  await h.webhook(privateMsg(3001, "/start", 991001));
+  assert.equal((await d1.prepare("SELECT user_state FROM users WHERE user_id='3001'").first()).user_state, "pending_verification", "旧总开关为 false 也不影响题库验证开启时出题");
+  await answerCurrentQa(h, 3001, 991002);
+  assert.equal((await d1.prepare("SELECT user_state FROM users WHERE user_id='3001'").first()).user_state, "verified");
+
+  // 2. 关闭题库验证后，两个验证模块都关 -> /start 直接 verified，发消息直接转发
+  await h.webhook({
+    update_id: 991003,
+    callback_query: { id: "cboff", from: { id: 111 }, data: "config:toggle:qa_bank_enabled:false", message: { message_id: 90, chat: { id: 111, type: "private" } } }
+  });
+  assert.equal((await d1.prepare("SELECT value FROM config WHERE key='qa_bank_enabled'").first()).value, "false");
+  await h.webhook(privateMsg(3002, "/start", 991004));
+  assert.equal((await d1.prepare("SELECT user_state FROM users WHERE user_id='3002'").first()).user_state, "verified");
+  await h.webhook(privateMsg(3002, "直接咨询问题", 991005));
+  const st = await h.mockState();
+  assert.ok(st.calls.some(c => c.method === "forwardMessage"), "两开关关闭时直接转发无需验证");
 });

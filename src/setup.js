@@ -186,16 +186,16 @@ export async function collectDiagnostics(env, { baseUrl = "", repair = false, ct
     const captchaOn = await getBool("enable_verify", env);
     const mode = normalizeCaptchaMode(await getCfg("captcha_mode", env));
     const meta = getCaptchaMeta(mode);
-    const qaOn = await getBool("enable_qa_verify", env);
+    const bankOn = await getBool("qa_bank_enabled", env);
     if (captchaOn) {
       const { siteKey, secretKey } = await getCaptchaKeys(env, mode);
       if (siteKey && secretKey) {
-        add("captcha", "人机验证配置", true, `${meta.label} 密钥已配置（问答验证${qaOn ? "同时开启" : "已关闭"}）`, "", false);
+        add("captcha", "人机验证配置", true, `${meta.label} 密钥已配置（题库验证${bankOn ? "同时开启" : "已关闭"}）`, "", false);
       } else {
         add("captcha", "人机验证配置", false, `已开启 ${meta.label}，但缺少 ${meta.publicLabel} / ${meta.secretLabel}`, "可在私聊 /start → 基础 → 人机验证密钥 直接在 Bot 内填写，或补齐 Secrets 后点面板关闭验证码。", true);
       }
     } else {
-      add("captcha", "人机验证配置", true, `第三方验证码未开启（问答验证${qaOn ? "已开启" : "已关闭"}）`, "", false);
+      add("captcha", "人机验证配置", true, `第三方验证码未开启（题库验证${bankOn ? "已开启" : "已关闭"}）`, "", false);
     }
   } catch (e) {
     add("captcha", "人机验证配置", false, `读取验证配置失败：${e?.message || e}`, "", false);

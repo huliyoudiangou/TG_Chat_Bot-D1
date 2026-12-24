@@ -225,23 +225,24 @@ export async function handleAdminConfig(cid, mid, type, key, val, env) {
       if (key === "base") {
         const mode = normalizeCaptchaMode(await getCfg("captcha_mode", env));
         const captchaOn = await getBool("enable_verify", env);
-        const qaOn = await getBool("enable_qa_verify", env);
+        const bankOn = await getBool("qa_bank_enabled", env);
+        const count = await getQuestionBankCount(env).catch(() => 0);
         let statusText = "❌ 已关闭";
         if (captchaOn) statusText = getCaptchaMeta(mode).label;
 
-        return render(`<b>基础配置</b>\n验证码模式: ${statusText}\n问题验证: ${qaOn ? "✅ 开启" : "❌ 关闭"}`, {
-          inline_keyboard: [
-            [
-              { text: "欢迎语", callback_data: "config:edit:welcome_msg" },
-              { text: "默认问题", callback_data: "config:edit:verif_q" },
-              { text: "默认答案", callback_data: "config:edit:verif_a" }
-            ],
-            [{ text: `验证码模式: ${statusText} (点击切换)`, callback_data: "config:rotate_mode" }],
-            [{ text: `问题验证: ${qaOn ? "✅ 开启" : "❌ 关闭"}`, callback_data: `config:toggle:enable_qa_verify:${!qaOn}` }],
-            [{ text: "🔑 人机验证密钥", callback_data: "config:menu:keys" }, { text: "📚 问答题库", callback_data: "config:menu:qa" }],
-            [back]
-          ]
-        });
+        return render(
+          `⚙️ <b>基础与验证设置</b>\n🤖 人机验证: <b>${statusText}</b>\n📚 题库验证: <b>${bankOn ? `✅ 开启（题库 ${count} 题）` : "❌ 已关闭"}</b>\n\n` +
+            `组合规则：两者都开在同一页面一次完成；只开人机只做滑块/验证；只开题库在聊天里随机出题。`,
+          {
+            inline_keyboard: [
+              [{ text: "👋 修改欢迎语", callback_data: "config:edit:welcome_msg" }],
+              [{ text: `🤖 人机验证: ${statusText} (点击切换)`, callback_data: "config:rotate_mode" }],
+              [{ text: `📚 题库验证: ${bankOn ? "✅ 开启 (点击关闭)" : "❌ 关闭 (点击开启)"}`, callback_data: `config:toggle:qa_bank_enabled:${!bankOn}` }],
+              [{ text: "🔑 人机验证密钥", callback_data: "config:menu:keys" }, { text: "📚 问答题库", callback_data: "config:menu:qa" }],
+              [back]
+            ]
+          }
+        );
       }
 
       if (key === "keys") return renderCaptchaKeysView(render, env, back);
@@ -249,16 +250,13 @@ export async function handleAdminConfig(cid, mid, type, key, val, env) {
       if (key === "qa") {
         const count = await getQuestionBankCount(env);
         const bankOn = await getBool("qa_bank_enabled", env);
-        const qaOn = await getBool("enable_qa_verify", env);
         return render(
-          `📚 <b>问答题库管理</b>\n\n题库现有题目：<b>${count}</b> 道\n随机抽题模式：${bankOn ? "✅ 开启（每次从题库随机抽 1 题）" : "❌ 关闭（使用手动默认问题）"}\n问题验证总开关：${qaOn ? "✅ 开启" : "❌ 关闭"}${!qaOn ? "\n⚠️ <b>注意：「问题验证」总开关处于关闭状态，所以题库不会出题！</b>" : ""}\n\n` +
-            `${!qaOn ? "👇 点击下方按钮一键开启问题验证与题库抽题：\n\n" : ""}` +
-            `💡 <b>导入题库</b>：私聊我发送\n<code>/import_qa [{"q":"1+3=?","a":"4"}]</code>\n也支持回复一段 JSON 消息或回复 <code>.json</code> 文件发送 <code>/import_qa</code>（不受 4096 字消息长度限制）。\n` +
-            `🧹 私聊发送 <code>/clear_qa</code> 可清空题库；题库为空时自动回退到「默认问题/默认答案」。`,
+          `📚 <b>题库验证管理</b>\n\n题库现有题目：<b>${count}</b> 道\n题库验证状态：${bankOn ? "✅ 开启（每次随机抽 1 题）" : "❌ 已关闭"}\n\n` +
+            `💡 <b>导入题库</b>：私聊我发送\n<code>/import_qa [{"q":"1+3=?","a":"4"}]</code>\n也支持回复 JSON 消息，或回复/附带 <code>.json</code> 文件发送 <code>/import_qa</code>。\n` +
+            `🧹 私聊发送 <code>/clear_qa</code> 可清空题库。若题库为空时用户触发验证，会临时放行并私聊提醒你补充题目，不会卡死用户。`,
           {
             inline_keyboard: [
-              ...(!qaOn ? [[{ text: "👉 一键开启「问题验证」总开关与题库", callback_data: "config:qa_master_on" }]] : []),
-              [{ text: bankOn ? "✅ 随机抽题：开启（点按关闭）" : "❌ 随机抽题：关闭（点按开启）", callback_data: `config:toggle:qa_bank_enabled:${!bankOn}` }],
+              [{ text: bankOn ? "✅ 题库验证：开启（点按关闭）" : "❌ 题库验证：关闭（点按开启）", callback_data: `config:toggle:qa_bank_enabled:${!bankOn}` }],
               [{ text: "🎲 随机预览 5 题", callback_data: "config:preview_qa" }, { text: "📥 恢复内置 50 题", callback_data: "config:seed_qa" }],
               [{ text: "🗑 清空题库", callback_data: "config:clear_qa" }],
               [{ text: "🔙 返回基础设置", callback_data: "config:menu:base" }, back]
@@ -312,19 +310,12 @@ export async function handleAdminConfig(cid, mid, type, key, val, env) {
       }
     }
 
-    if (type === "qa_master_on") {
-      await setCfg("enable_qa_verify", "true", env);
-      await setCfg("qa_bank_enabled", "true", env);
-      return handleAdminConfig(cid, mid, "menu", "qa", null, env);
-    }
-
     if (type === "toggle") {
-      await setCfg(key, val, env);
-      // 开启题库随机抽题时同步开启「问题验证」总开关，避免只开题库不出题的误解
-      if (key === "qa_bank_enabled" && val === "true") await setCfg("enable_qa_verify", "true", env);
-      if (key === "busy_mode") return handleAdminConfig(cid, mid, "menu", "busy", null, env);
-      if (key === "enable_qa_verify") return handleAdminConfig(cid, mid, "menu", "base", null, env);
-      if (key === "qa_bank_enabled") return handleAdminConfig(cid, mid, "menu", "qa", null, env);
+      // 兼容旧面板消息里的「问题验证」按钮：统一映射到题库验证开关
+      const realKey = key === "enable_qa_verify" ? "qa_bank_enabled" : key;
+      await setCfg(realKey, val, env);
+      if (realKey === "busy_mode") return handleAdminConfig(cid, mid, "menu", "busy", null, env);
+      if (realKey === "qa_bank_enabled") return handleAdminConfig(cid, mid, "menu", "qa", null, env);
       return render("🛠 <b>过滤设置</b>", await getFilterKB(env));
     }
 
@@ -359,7 +350,7 @@ export async function handleAdminConfig(cid, mid, type, key, val, env) {
     }
 
     if (type === "clear_qa") {
-      return render("⚠️ 确定要清空整个问答题库吗？\n清空后不会自动重灌内置题（除非你手动点击恢复）。题库为空时问答验证回退到默认问题。", {
+      return render("⚠️ 确定要清空整个问答题库吗？\n清空后不会自动重灌内置题（除非你手动点击恢复）。题库为空时会临时放行用户并提醒你补充。", {
         inline_keyboard: [
           [{ text: "⚠️ 确认清空题库", callback_data: "config:clear_qa_yes" }],
           [{ text: "取消", callback_data: "config:menu:qa" }]

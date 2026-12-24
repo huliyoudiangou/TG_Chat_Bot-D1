@@ -158,8 +158,8 @@ async function handlePrivateEdit(msg, env) {
   if (u.is_blocked && !(await isAuthAdmin(id, env))) return;
 
   const verifyOn = await getBool("enable_verify", env);
-  const qaOn = await getBool("enable_qa_verify", env);
-  if (u.user_state !== "verified" && (verifyOn || qaOn)) return;
+  const bankOn = await getBool("qa_bank_enabled", env);
+  if (u.user_state !== "verified" && (verifyOn || bankOn)) return;
 
   if (!(await isAuthAdmin(id, env))) {
     const rl = await checkRateLimit(id, env);
@@ -306,7 +306,7 @@ async function handlePrivate(msg, env, ctx, baseUrl) {
     await clearQuestionBank(env);
     return api(env.BOT_TOKEN, "sendMessage", {
       chat_id: id,
-      text: "🗑 题库已清空（0 题）。\n题库为空时若用户触发问答，会自动回退使用「基础」里的默认问题与默认答案，不会卡死。\n需要恢复可去 /start → 基础 → 问答题库 点击「恢复内置 50 题」。"
+      text: "🗑 题库已清空（0 题）。\n题库为空期间若用户触发题库验证，会临时放行并私聊提醒你补充，不会卡死。\n需要恢复可去 /start → 基础 → 问答题库 点击「恢复内置 50 题」。"
     });
   }
 
@@ -333,20 +333,19 @@ async function handlePrivate(msg, env, ctx, baseUrl) {
     }
   }
 
-  // 验证拦截：注意只要启用验证就绝不因缺 URL/缺密钥而静默放行
+  // 只有两个验证模块：人机验证 (enable_verify) 与 题库验证 (qa_bank_enabled)
   const verifyOn = await getBool("enable_verify", env);
-  const qaOn = await getBool("enable_qa_verify", env);
+  const bankOn = await getBool("qa_bank_enabled", env);
 
-  if (u0.user_state !== "verified" && (verifyOn || qaOn)) {
-    if (u0.user_state === "pending_verification" && text && !cmd) {
-      // 只有“未开启人机验证”或“已通过人机验证后进入问答”的用户才能答题推进；
-      // 管理员中途开启验证码后，旧的 pending_verification 用户必须先去完成人机验证。
-      if (!verifyOn || u0.user_info?.qa_after_captcha === true) return verifyAnswer(id, text, env);
+  if (u0.user_state !== "verified" && (verifyOn || bankOn)) {
+    // 直接在聊天内答题仅限：①未开人机验证的纯题库模式；②服务端记录已通过人机验证(qa_after_captcha)的回退会话
+    if (bankOn && u0.user_state === "pending_verification" && text && !cmd && (!verifyOn || u0.user_info?.qa_after_captcha === true)) {
+      return verifyAnswer(id, text, env);
     }
     return sendStart(id, msg, env, baseUrl);
   }
 
-  if (u0.user_state !== "verified" && !verifyOn && !qaOn) {
+  if (u0.user_state !== "verified" && !verifyOn && !bankOn) {
     await updUser(id, { user_state: "verified" }, env);
     u0.user_state = "verified";
   }
@@ -396,7 +395,7 @@ async function sendStart(id, msg, env, baseUrl) {
 
   const url = normalizePublicBase(baseUrl || (await getPublicBaseUrl(env).catch(() => "")));
   const vOn = await getBool("enable_verify", env);
-  const qaOn = await getBool("enable_qa_verify", env);
+  const bankOn = await getBool("qa_bank_enabled", env);
 
   if (vOn) {
     const mode = normalizeCaptchaMode(await getCfg("captcha_mode", env));
@@ -425,7 +424,9 @@ async function sendStart(id, msg, env, baseUrl) {
 
     return api(env.BOT_TOKEN, "sendMessage", {
       chat_id: id,
-      text: "🛡️ <b>安全验证</b>\n请点击下方按钮完成人机验证以继续。",
+      text: bankOn
+        ? "🛡️ <b>安全验证</b>\n请点击下方按钮完成人机验证与问答验证（在同一页面一次完成）。"
+        : "🛡️ <b>安全验证</b>\n请点击下方按钮完成人机验证以继续。",
       parse_mode: "HTML",
       reply_markup: {
         inline_keyboard: [
@@ -435,7 +436,7 @@ async function sendStart(id, msg, env, baseUrl) {
     });
   }
 
-  if (qaOn) {
+  if (bankOn) {
     return assignQaQuestion(id, env, { afterCaptcha: false });
   }
 

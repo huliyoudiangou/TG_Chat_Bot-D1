@@ -1,5 +1,16 @@
-import { getBool, getCfg, getRandomBankQuestion, getUser, updUser } from "./db.js";
+import { getRandomBankQuestion, getUser, updUser } from "./db.js";
+import { acquireLocalLock } from "./config.js";
 import { api } from "./telegram.js";
+
+async function notifyEmptyBank(env) {
+  if (!acquireLocalLock("qa_bank_empty_admin_alert", 3_600_000)) return;
+  for (const adminId of String(env.ADMIN_IDS || "").split(/[,，]/).map(s => s.trim()).filter(Boolean)) {
+    await api(env.BOT_TOKEN, "sendMessage", {
+      chat_id: adminId,
+      text: "⚠️ 题库当前为空，触发了题库验证的用户已被临时放行。\n请到 /start → 基础 → 问答题库 补充题目，或点击「恢复内置 50 题」。"
+    }).catch(() => {});
+  }
+}
 
 const LETTERS = "ABCDEFGH";
 
@@ -73,18 +84,12 @@ export async function preparePageQaForUser(userId, env) {
     };
   }
 
-  const bankOn = await getBool("qa_bank_enabled", env);
-  const row = bankOn ? await getRandomBankQuestion(env) : null;
-  let s;
-  if (row) {
-    s = buildSessionFromRow(row);
-  } else {
-    s = {
-      prompt: String(await getCfg("verif_q", env)),
-      displayOptions: null,
-      expected: String(await getCfg("verif_a", env)).trim()
-    };
+  const row = await getRandomBankQuestion(env);
+  if (!row) {
+    await notifyEmptyBank(env);
+    return null;
   }
+  const s = buildSessionFromRow(row);
 
   await updUser(userId, {
     user_info: {
@@ -99,22 +104,24 @@ export async function preparePageQaForUser(userId, env) {
   return { prompt: s.prompt, displayOptions: s.displayOptions };
 }
 
-// 给用户抽取并下发一道问答，同时把 expected_answer 与该会话绑定（避免并发抽题/改配置导致对错串题）
+// 给用户抽取并下发一道题库问答，同时把 expected_answer 与该会话绑定
+// 题库为空时临时放行并告警管理员，不再使用固定默认题兜底
 export async function assignQaQuestion(userId, env, { afterCaptcha = false } = {}) {
-  const bankOn = await getBool("qa_bank_enabled", env);
-  const row = bankOn ? await getRandomBankQuestion(env) : null;
-
-  let session;
-  if (row) {
-    session = buildSessionFromRow(row);
-  } else {
-    if (bankOn) console.warn("Question bank is empty; falling back to default verif_q/verif_a.");
-    session = {
-      questionText: String(await getCfg("verif_q", env)),
-      expected: String(await getCfg("verif_a", env)).trim(),
-      options: null
-    };
+  const row = await getRandomBankQuestion(env);
+  if (!row) {
+    await notifyEmptyBank(env);
+    await updUser(userId, {
+      user_state: "verified",
+      user_info: { qa_expected: "", qa_options: null, qa_after_captcha: false, qa_shown_on_page: false, verify_nonce: "", verify_nonce_ts: 0 }
+    }, env);
+    await api(env.BOT_TOKEN, "sendMessage", {
+      chat_id: userId,
+      text: "✅ 题库正在维护，本次已为您放行，请直接发送消息以联系管理员。"
+    }).catch(() => {});
+    return { usedBank: false, empty: true };
   }
+
+  const session = buildSessionFromRow(row);
 
   // 先落库 expected，再发题；若发送失败则 Webhook 重试会重新抽题并更新状态
   await updUser(userId, {
@@ -133,7 +140,7 @@ export async function assignQaQuestion(userId, env, { afterCaptcha = false } = {
     chat_id: userId,
     text: "❓ 安全提问\n" + session.questionText
   });
-  return { usedBank: !!row, ...session };
+  return { usedBank: true, ...session };
 }
 
 const normAns = s => String(s ?? "").trim().toLowerCase().replace(/\s+/g, "");
