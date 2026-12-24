@@ -3,6 +3,7 @@ import { getBool, getCfg, getUser, updUser } from "./db.js";
 import { isAuthAdmin } from "./auth.js";
 import { api, verifyTelegramInitData } from "./telegram.js";
 import { checkSubmitRateLimit } from "./db.js";
+import { assignQaQuestion, checkSessionAnswer } from "./qa-bank.js";
 import { bytesToHex, escapeHTML, hmacSha256Bytes, randomHex, strToBytes } from "./utils.js";
 
 const jsSafeString = value => JSON.stringify(value).replace(/</g, "\\u003c").replace(/>/g, "\\u003e").replace(/&/g, "\\u0026");
@@ -300,11 +301,8 @@ export async function handleTokenSubmit(req, env) {
     }
 
     if (await getBool("enable_qa_verify", env)) {
-      await updUser(uid, { user_state: "pending_verification", user_info: { qa_after_captcha: true } }, env);
-      await api(env.BOT_TOKEN, "sendMessage", {
-        chat_id: uid,
-        text: "✅ 验证通过！\n请继续回答：\n" + (await getCfg("verif_q", env))
-      });
+      await api(env.BOT_TOKEN, "sendMessage", { chat_id: uid, text: "✅ 人机验证通过！" }).catch(() => {});
+      await assignQaQuestion(uid, env, { afterCaptcha: true });
     } else {
       await updUser(uid, { user_state: "verified", user_info: { qa_after_captcha: false } }, env);
       await api(env.BOT_TOKEN, "sendMessage", { chat_id: uid, text: "✅ 验证通过！\n请直接发送消息以联系管理员。" });
@@ -318,8 +316,10 @@ export async function handleTokenSubmit(req, env) {
 }
 
 export async function verifyAnswer(id, ans, env) {
-  if (String(ans).trim() === String(await getCfg("verif_a", env)).trim()) {
-    await updUser(id, { user_state: "verified", user_info: { qa_after_captcha: false } }, env);
+  const u = await getUser(id, env);
+  const fallback = await getCfg("verif_a", env);
+  if (checkSessionAnswer(u, ans, fallback)) {
+    await updUser(id, { user_state: "verified", user_info: { qa_after_captcha: false, qa_expected: "", qa_options: null } }, env);
     await api(env.BOT_TOKEN, "sendMessage", { chat_id: id, text: "✅ 验证通过！\n请直接发送消息以联系管理员。" });
   } else {
     await api(env.BOT_TOKEN, "sendMessage", { chat_id: id, text: "❌ 回答错误，请重试。" });

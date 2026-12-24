@@ -3,6 +3,14 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { BOT_TOKEN, ORIGIN, expectedSecret, groupMsg, privateMsg, startHarness, waitFor } from "./harness.js";
 
+async function answerCurrentQa(h, userId, updateId) {
+  const d1 = await h.db();
+  const row = await d1.prepare("SELECT user_info_json FROM users WHERE user_id = ?").bind(String(userId)).first();
+  const expected = JSON.parse(row.user_info_json).qa_expected;
+  if (expected === undefined || String(expected) === "") throw new Error("缺少会话 qa_expected");
+  return h.webhook(privateMsg(userId, String(expected), updateId));
+}
+
 function signInitData(user, token = BOT_TOKEN) {
   const params = new URLSearchParams({
     auth_date: String(Math.floor(Date.now() / 1000)),
@@ -131,7 +139,7 @@ test("默认零密钥问答验证 + /bind 绑定话题群 + 双向转发与群�
   assert.equal(u.user_state, "pending_verification");
   assert.equal(u.topic_id, null);
 
-  await h.webhook(privateMsg(555, "2", 610005));
+  await answerCurrentQa(h, 555, 610005);
   u = await (await h.db()).prepare("SELECT user_state, topic_id FROM users WHERE user_id='555'").first();
   assert.equal(u.user_state, "verified");
 
@@ -322,7 +330,7 @@ test("开启人机验证后旧的 QA 待答状态不能直接答题绕过，完�
   assert.equal(JSON.parse(u.user_info_json).qa_after_captcha, true);
 
   // 此时回答正确答案才真正 verified
-  await h.webhook(privateMsg(444, "2", 920004));
+  await answerCurrentQa(h, 444, 920004);
   u = await (await h.db()).prepare("SELECT user_state FROM users WHERE user_id='444'").first();
   assert.equal(u.user_state, "verified");
 });
@@ -333,7 +341,7 @@ test("已验证用户被屏蔽、重置或存在违禁词时，编辑历史私�
   await h.setup();
 
   await h.webhook(privateMsg(555, "/start", 930001));
-  await h.webhook(privateMsg(555, "2", 930002));
+  await answerCurrentQa(h, 555, 930002);
   await h.webhook(privateMsg(555, "建立话题", 930003));
   let st = await h.mockState();
   const baselineNotices = st.calls.filter(c => c.method === "sendMessage" && String(c.body.text).includes("用户修改了消息")).length;
@@ -364,7 +372,7 @@ test("已验证用户被屏蔽、重置或存在违禁词时，编辑历史私�
 });
 
 test("欢迎语/问题含 HTML 特殊字符时降级纯文本不陷入 500，长屏蔽词按钮不超过 64 字节且可删除", async t => {
-  const h = await startHarness();
+  const h = await startHarness({ QA_BANK_ENABLED: "false" }); // 此测试专门验证手动默认问题兜底路径
   t.after(() => h.close());
   await h.setup();
 
@@ -532,7 +540,7 @@ test("Bot 面板内两步填写验证密钥：自动撤回 Secret、打码展示
     })
   });
   assert.equal(sub.status, 200);
-  await h.webhook(privateMsg(888, "2", 960008));
+  await answerCurrentQa(h, 888, 960008);
   uRow = await d1.prepare("SELECT user_state FROM users WHERE user_id='888'").first();
   assert.equal(uRow.user_state, "verified");
 });
@@ -638,4 +646,91 @@ test("极验 GeeTest 4.0：Bot 内填 captcha_id/captcha_key、轮换切换、�
   assert.equal(badSub.status, 400);
   const row998 = await d1.prepare("SELECT user_state FROM users WHERE user_id='998'").first();
   assert.equal(row998.user_state, "pending_turnstile", "极验返回失败不得标记已验证");
+});
+
+test("内置 50 题库随机抽题会话绑定、导入/预览/清空与清空后默认题兜底", async t => {
+  const h = await startHarness();
+  t.after(() => h.close());
+  await h.setup();
+
+  const d1 = await h.db();
+  const cnt0 = await d1.prepare("SELECT COUNT(*) AS c FROM question_bank").first();
+  assert.equal(Number(cnt0.c), 50, "首次初始化应自动内置 50 道题");
+
+  // 非管理员不能导入题库
+  await h.webhook(privateMsg(777, '/import_qa [{"q":"坏题","a":"坏"}]', 980001));
+  assert.equal(Number((await d1.prepare("SELECT COUNT(*) AS c FROM question_bank").first()).c), 50);
+
+  // 主管理员 JSON 导入（含自定义题与选择题两种格式 + 1 条格式错误）
+  const payload = JSON.stringify([
+    { q: "自定义专项题甲：8 加 9 等于几（只填数字）？", a: "17" },
+    { q: "测试选择题：哪种颜色是植物叶子的常见颜色？", options: ["蓝色", "绿色", "黑色"], a: "绿色" },
+    { q: "", a: "缺问题" }
+  ]);
+  await h.webhook(privateMsg(111, `/import_qa ${payload}`, 980002));
+  let st = await h.mockState();
+  assert.ok(st.calls.some(c => String(c.body.text || "").includes("新增：2 道") && String(c.body.text).includes("当前题库总数：52")));
+  assert.equal(Number((await d1.prepare("SELECT COUNT(*) AS c FROM question_bank").first()).c), 52);
+
+  // 选择题在题库里的存储格式与原 Guard 一致
+  const selRow = await d1.prepare("SELECT question, answer FROM question_bank WHERE answer='绿色'").first();
+  assert.equal(JSON.parse(selRow.question).type, "select");
+
+  // 面板查看题库与预览
+  await h.webhook({
+    update_id: 980003,
+    callback_query: { id: "cbqa1", from: { id: 111 }, data: "config:menu:qa", message: { message_id: 81, chat: { id: 111, type: "private" } } }
+  });
+  await h.webhook({
+    update_id: 980004,
+    callback_query: { id: "cbqa2", from: { id: 111 }, data: "config:preview_qa", message: { message_id: 81, chat: { id: 111, type: "private" } } }
+  });
+  st = await h.mockState();
+  assert.ok(st.calls.some(c => String(c.body.text || "").includes("随机预览")));
+
+  // 随机抽题并把正确答案与当前用户会话绑定
+  await h.webhook(privateMsg(701, "/start", 980005));
+  const u701 = await d1.prepare("SELECT user_state, user_info_json FROM users WHERE user_id='701'").first();
+  assert.equal(u701.user_state, "pending_verification");
+  const exp701 = JSON.parse(u701.user_info_json).qa_expected;
+  assert.ok(exp701 && String(exp701).length > 0);
+
+  // 错误答案不能通过
+  await h.webhook(privateMsg(701, "肯定不对的错答案XYZ", 980006));
+  assert.equal((await d1.prepare("SELECT user_state FROM users WHERE user_id='701'").first()).user_state, "pending_verification");
+  await answerCurrentQa(h, 701, 980007);
+  assert.equal((await d1.prepare("SELECT user_state FROM users WHERE user_id='701'").first()).user_state, "verified");
+
+  // /clear_qa 清空后不再自动重灌，新用户回退到默认问题 1+1=2 不卡死
+  await h.webhook(privateMsg(111, "/clear_qa", 980008));
+  assert.equal(Number((await d1.prepare("SELECT COUNT(*) AS c FROM question_bank").first()).c), 0);
+  await h.webhook(privateMsg(702, "/start", 980009));
+  const u702 = await d1.prepare("SELECT user_info_json FROM users WHERE user_id='702'").first();
+  assert.equal(JSON.parse(u702.user_info_json).qa_expected, "2");
+  await h.webhook(privateMsg(702, "2", 980010));
+  assert.equal((await d1.prepare("SELECT user_state FROM users WHERE user_id='702'").first()).user_state, "verified");
+});
+
+test("通过 .json 文件说明中的 /import_qa 上传题库（getFile + 文件下载解析）", async t => {
+  const h = await startHarness();
+  t.after(() => h.close());
+  await h.setup();
+
+  const fileRows = [{ q: "文件题库专项：7 乘 7 等于几（只填数字）？", a: "49" }];
+  await h.mockPatch({ fileText: JSON.stringify(fileRows) });
+  const base = privateMsg(111, "", 990001);
+  base.message.text = undefined;
+  base.message.caption = "/import_qa";
+  base.message.document = { file_id: "doc_file_1", file_name: "questions.json", file_size: 80 };
+
+  const r = await h.webhook(base);
+  assert.equal(r.status, 200);
+  const st = await h.mockState();
+  assert.ok(st.calls.some(c => c.method === "getFile" && c.body.file_id === "doc_file_1"));
+  assert.ok(st.calls.some(c => c.method === "downloadFile"));
+  assert.ok(st.calls.some(c => String(c.body?.text || "").includes("新增：1 道")));
+
+  const d1 = await h.db();
+  const row = await d1.prepare("SELECT answer FROM question_bank WHERE question = ?").bind("文件题库专项：7 乘 7 等于几（只填数字）？").first();
+  assert.equal(row.answer, "49");
 });

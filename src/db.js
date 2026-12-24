@@ -14,6 +14,7 @@ import {
   envNameForConfigKey
 } from "./config.js";
 import { safeParse } from "./utils.js";
+import { BUILTIN_QA, toBankRow } from "./qa-bank-data.js";
 
 const SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT)`,
@@ -45,7 +46,12 @@ const SCHEMA_STATEMENTS = [
     ts INTEGER,
     count INTEGER
   )`,
-  `CREATE INDEX IF NOT EXISTS idx_ratelimits_ts ON ratelimits(ts)`
+  `CREATE INDEX IF NOT EXISTS idx_ratelimits_ts ON ratelimits(ts)`,
+  `CREATE TABLE IF NOT EXISTS question_bank (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    question TEXT NOT NULL,
+    answer TEXT NOT NULL
+  )`
 ];
 
 // Worker isolate 与绑定在整个生命周期内固定：同一 isolate 只需初始化一次，不依赖每次请求的 env 代理对象引用相等
@@ -188,6 +194,7 @@ export function ensureDatabase(env, ctx) {
     await env.TG_BOT_DB.batch(SCHEMA_STATEMENTS.map(q => env.TG_BOT_DB.prepare(q)));
     await sql(env, "SELECT 1 FROM config LIMIT 1", [], "first");
     await ensureUserColumns(env);
+    await ensureBuiltinQaSeeded(env);
     await maybeScheduleMaintenance(env, ctx);
     return true;
   })().catch(e => {
@@ -207,6 +214,79 @@ async function ensureUserColumns(env) {
   }
   if (!cols.has("topic_create_ts")) {
     await tryRun(env, "ALTER TABLE users ADD COLUMN topic_create_ts INTEGER DEFAULT 0");
+  }
+}
+
+// ---------------- 问答题库（question_bank） ----------------
+
+export async function getQuestionBankCount(env) {
+  const row = await sql(env, "SELECT COUNT(*) AS c FROM question_bank", [], "first");
+  return Number(row?.c || 0);
+}
+
+export async function getRandomBankQuestion(env) {
+  return sql(env, "SELECT id, question, answer FROM question_bank ORDER BY RANDOM() LIMIT 1", [], "first");
+}
+
+export async function getPreviewQuestions(env, limit = 5) {
+  const lim = Math.max(1, Math.min(20, Number(limit) || 5));
+  const r = await sql(env, `SELECT question, answer FROM question_bank ORDER BY RANDOM() LIMIT ${lim}`, [], "all");
+  return r?.results || [];
+}
+
+export async function importQuestionRows(env, rows) {
+  if (!Array.isArray(rows) || !rows.length) {
+    return { added: 0, duplicates: 0, total: await getQuestionBankCount(env) };
+  }
+  const existingRes = await sql(env, "SELECT question FROM question_bank", [], "all");
+  const seen = new Set((existingRes?.results || []).map(r => r.question));
+  const uniqueRows = [];
+  for (const r of rows) {
+    if (!r || typeof r.question !== "string" || !r.question || seen.has(r.question)) continue;
+    seen.add(r.question);
+    uniqueRows.push(r);
+  }
+
+  // 分批写入，避免单批 statements 过大
+  for (let i = 0; i < uniqueRows.length; i += 50) {
+    const chunk = uniqueRows.slice(i, i + 50);
+    await env.TG_BOT_DB.batch(
+      chunk.map(r => env.TG_BOT_DB.prepare("INSERT INTO question_bank (question, answer) VALUES (?, ?)").bind(r.question, r.answer))
+    );
+  }
+  return {
+    added: uniqueRows.length,
+    duplicates: rows.length - uniqueRows.length,
+    total: await getQuestionBankCount(env)
+  };
+}
+
+export async function clearQuestionBank(env) {
+  await sql(env, "DELETE FROM question_bank");
+  await setCfg("qa_builtin_seeded", "1", env); // 明确保持种子标记，避免清空后下个请求又自动灌回 50 题
+  return getQuestionBankCount(env);
+}
+
+export async function seedBuiltinQaManual(env) {
+  const rows = BUILTIN_QA.map(toBankRow);
+  const res = await importQuestionRows(env, rows);
+  await setCfg("qa_builtin_seeded", "1", env);
+  return res;
+}
+
+async function ensureBuiltinQaSeeded(env) {
+  try {
+    await tryRun(env, "INSERT OR IGNORE INTO config (key, value) VALUES ('qa_builtin_seeded', '0')");
+    // 原子抢种子权：多 isolate 首次并发时只有一个写入
+    const claim = await tryRun(env, "UPDATE config SET value='1' WHERE key='qa_builtin_seeded' AND value='0'");
+    const won = (claim?.meta?.changes ?? 0) === 1;
+    if (won) {
+      await importQuestionRows(env, BUILTIN_QA.map(toBankRow));
+      CACHE.ts = 0;
+      console.log("Question bank: seeded built-in questions on first use.");
+    }
+  } catch (e) {
+    console.warn("Builtin QA seed skipped/failed (non-fatal):", e?.message || e);
   }
 }
 

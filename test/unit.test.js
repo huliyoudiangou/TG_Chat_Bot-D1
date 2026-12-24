@@ -17,6 +17,9 @@ import { resetRuntimeCaches } from "../src/config.js";
 import { api, verifyTelegramInitData } from "../src/telegram.js";
 import { getUMeta, maskSecret, normalizeBaseUrl, safeRegexTest } from "../src/utils.js";
 import { getCaptchaKeys, verifyGeeTestCaptcha } from "../src/verify.js";
+import { BUILTIN_QA, toBankRow } from "../src/qa-bank-data.js";
+import { buildSessionFromRow, checkSessionAnswer, parseImportPayload } from "../src/qa-bank.js";
+import { clearQuestionBank, getQuestionBankCount, seedBuiltinQaManual, importQuestionRows } from "../src/db.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -325,4 +328,73 @@ test("极验 4.0 二次校验：HMAC-SHA256 签名与表单格式正确，严格
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+test("问答题库：内置 50 道合法唯一、0002 SQL 迁移与运行时种子一致且清空后不重灌", async () => {
+  assert.equal(BUILTIN_QA.length, 50);
+  const builtinRows = BUILTIN_QA.map(toBankRow);
+  assert.equal(new Set(builtinRows.map(r => r.question)).size, 50);
+  for (const item of BUILTIN_QA) {
+    if (item.options) assert.ok(item.options.includes(item.a));
+  }
+
+  // 真实执行 SQL 迁移文件验证语法和内置条数
+  const sqliteRaw = new DatabaseSync(":memory:");
+  const m1 = fs.readFileSync(new URL("../migrations/0001_init.sql", import.meta.url), "utf8");
+  const m2 = fs.readFileSync(new URL("../migrations/0002_question_bank.sql", import.meta.url), "utf8");
+  sqliteRaw.exec(m1);
+  sqliteRaw.exec(m2);
+  assert.equal(sqliteRaw.prepare("SELECT COUNT(*) AS c FROM question_bank").get().c, 50);
+  sqliteRaw.close();
+
+  // 运行时 ensureDatabase 自动播种 + 去重恢复 + 清空后即使重置 isolate 也不再自动灌入
+  const env = makeEnv();
+  await ensureDatabase(env);
+  assert.equal(await getQuestionBankCount(env), 50);
+  const again = await seedBuiltinQaManual(env);
+  assert.equal(again.added, 0);
+  assert.equal(again.duplicates, 50);
+
+  await clearQuestionBank(env);
+  assert.equal(await getQuestionBankCount(env), 0);
+  resetDbInitForTests();
+  resetRuntimeCaches();
+  await ensureDatabase(env);
+  assert.equal(await getQuestionBankCount(env), 0, "清空后新 isolate 不得重新自动播种");
+  await seedBuiltinQaManual(env);
+  assert.equal(await getQuestionBankCount(env), 50);
+  env._raw.close();
+});
+
+test("问答会话判题：会话 expected_answer 隔离、选项字母或文本作答、导入格式归一", async () => {
+  const row = { question: JSON.stringify({ type: "select", text: "太阳从哪边升起？", options: ["东边", "西边"] }), answer: "东边" };
+  let sawLetterMatch = false;
+  for (let i = 0; i < 20; i++) {
+    const s = buildSessionFromRow(row);
+    assert.equal(s.expected, "东边");
+    assert.ok(Array.isArray(s.options) && s.options.length === 2);
+    const idx = s.options.indexOf("东边");
+    const letter = ["A", "B"][idx];
+    const fakeUser = { user_info: { qa_expected: s.expected, qa_options: s.options } };
+    assert.ok(checkSessionAnswer(fakeUser, letter, "2"), "字母作答应映射到洗牌后的正确选项");
+    assert.ok(checkSessionAnswer(fakeUser, " 东 边 ", "2"));
+    assert.ok(!checkSessionAnswer(fakeUser, s.options[1 - idx], "2"));
+    if (letter === "B") sawLetterMatch = true;
+  }
+  assert.ok(sawLetterMatch, "随机洗牌至少一次把正确项放到 B 位（20 次概率 > 99.9999%）");
+
+  assert.ok(checkSessionAnswer({ user_info: { qa_expected: "17" } }, " 17 "), "纯数字答案忽略首尾空格");
+  assert.ok(!checkSessionAnswer({ user_info: {} }, "3", "2"), "无会话 expected 时回退默认答案");
+
+  const parsed = parseImportPayload('```json\n[{"q":"天空什么颜色？","a":"蓝色"},{"question":"2+2=?","answer":4},["7+1=?","8"],{"q":"1+1=？","type":"select","options":["1","2"],"a":"B"}]\n```');
+  assert.equal(parsed.error, "");
+  assert.equal(parsed.invalid, 0);
+  assert.equal(parsed.rows.length, 4);
+  assert.equal(parsed.rows[1].answer, "4");
+  assert.equal(parsed.rows[2].question, "7+1=?");
+  assert.equal(parsed.rows[3].answer, "2", "选择题答案字母 B 应归一为选项文本");
+  assert.equal(JSON.parse(parsed.rows[3].question).type, "select");
+
+  const bad = parseImportPayload("not json");
+  assert.ok(bad.error && bad.rows.length === 0);
 });

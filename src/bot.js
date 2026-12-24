@@ -8,9 +8,12 @@ import {
   getCfg,
   getJsonCfg,
   getUser,
+  importQuestionRows,
+  clearQuestionBank,
   sql,
   updUser
 } from "./db.js";
+import { assignQaQuestion, parseImportPayload, readImportTextFromMessage } from "./qa-bank.js";
 import { isAuthAdmin, isPrimaryAdmin } from "./auth.js";
 import { api, getPublicBaseUrl, registerCommands } from "./telegram.js";
 import { getCaptchaKeys, getCaptchaMeta, normalizeCaptchaMode, verifyAnswer } from "./verify.js";
@@ -53,7 +56,7 @@ export async function handleUpdate(update, env, ctx, requestOrigin = "") {
   if (cmd?.name === "bind") return handleBindCommand(msg, cmd, env);
 
   // 群内的其他管理命令不要误转发给用户
-  if (cmd && ["doctor", "setup", "web", "start", "help", "reset"].includes(cmd.name)) {
+  if (cmd && ["doctor", "setup", "web", "start", "help", "reset", "import_qa", "clear_qa"].includes(cmd.name)) {
     const gid = await getAdminGroupId(env);
     if (gid && String(msg.chat.id) === gid && cmd.name === "help" && (await isAuthAdmin(msg.from?.id, env))) {
       return api(env.BOT_TOKEN, "sendMessage", {
@@ -174,7 +177,7 @@ async function handlePrivateEdit(msg, env) {
 async function handlePrivate(msg, env, ctx, baseUrl) {
   const id = msg.chat.id.toString();
   const text = msg.text || "";
-  const cmd = parseCommand(text);
+  const cmd = parseCommand(msg.text || msg.caption || "");
 
   const u0 = await getUser(id, env);
   if (u0.is_blocked && !(await isAuthAdmin(id, env))) {
@@ -263,12 +266,47 @@ async function handlePrivate(msg, env, ctx, baseUrl) {
 
   if (cmd?.name === "help" && authAdmin) {
     const extra = primaryAdmin
-      ? "\n• 私聊 /doctor：系统体检与权限检查\n• 私聊 /setup：自动重绑 Webhook 并体检\n• 私聊 /web：获取网页体检专属链接\n• 私聊 /reset <用户ID>：重置用户验证\n• 在话题群发送 /bind@机器人用户名：绑定/换绑管理群"
+      ? "\n• 私聊 /doctor：系统体检与权限检查\n• 私聊 /setup：自动重绑 Webhook 并体检\n• 私聊 /web：获取网页体检专属链接\n• 私聊 /reset <用户ID>：重置用户验证\n• 在话题群发送 /bind@机器人用户名：绑定/换绑管理群\n• 私聊 /import_qa：导入题库 JSON（或回复 .json 文件）\n• 私聊 /clear_qa：清空题库"
       : "";
     return api(env.BOT_TOKEN, "sendMessage", {
       chat_id: id,
       text: "ℹ️ <b>帮助</b>\n• 在用户话题内直接回复即可对话\n• 私聊 /start 打开控制面板\n• 点资料卡 ✏️ 写备注、🚫 屏蔽用户" + extra,
       parse_mode: "HTML"
+    });
+  }
+
+  if (primaryAdmin && cmd?.name === "import_qa") {
+    try {
+      const rawText = await readImportTextFromMessage(msg, cmd.args, env);
+      const parsed = parseImportPayload(rawText);
+      if (parsed.error) {
+        return api(env.BOT_TOKEN, "sendMessage", {
+          chat_id: id,
+          text:
+            `❌ ${parsed.error}\n\n支持格式示例：\n` +
+            '[{"q":"1+3=?","a":"4"},{"q":"天空是什么颜色？","a":"蓝色"}]\n\n' +
+            "选择题格式：\n" +
+            '[{"q":"太阳从哪边升起？","options":["东边","西边"],"a":"东边"}]\n\n' +
+            "💡 题目多时可整理为 .json 文件发送给我，并在文件说明里写 /import_qa（或回复该文件发送 /import_qa），不受单条消息长度限制。"
+        });
+      }
+      const res = await importQuestionRows(env, parsed.rows);
+      return api(env.BOT_TOKEN, "sendMessage", {
+        chat_id: id,
+        text:
+          `✅ 题库导入完成\n新增：${res.added} 道\n重复跳过：${res.duplicates} 道\n格式错误/批内重复跳过：${parsed.invalid || 0} 条\n当前题库总数：${res.total} 道\n\n` +
+          `在 /start → 基础 → 📚 问答题库 可开关“随机抽题”。`
+      });
+    } catch (e) {
+      return api(env.BOT_TOKEN, "sendMessage", { chat_id: id, text: `❌ 导入失败：${e?.message || e}` });
+    }
+  }
+
+  if (primaryAdmin && cmd?.name === "clear_qa") {
+    await clearQuestionBank(env);
+    return api(env.BOT_TOKEN, "sendMessage", {
+      chat_id: id,
+      text: "🗑 题库已清空（0 题）。\n题库为空时若用户触发问答，会自动回退使用「基础」里的默认问题与默认答案，不会卡死。\n需要恢复可去 /start → 基础 → 问答题库 点击「恢复内置 50 题」。"
     });
   }
 
@@ -398,10 +436,7 @@ async function sendStart(id, msg, env, baseUrl) {
   }
 
   if (qaOn) {
-    await updUser(id, { user_state: "pending_verification" }, env);
-    // 问题文本允许用户自定义，直接按纯文本发送，避免 < 或 & 触发 Telegram HTML entities 解析失败
-    const qText = "❓ 安全提问\n" + (await getCfg("verif_q", env));
-    return api(env.BOT_TOKEN, "sendMessage", { chat_id: id, text: qText });
+    return assignQaQuestion(id, env, { afterCaptcha: false });
   }
 
   await updUser(id, { user_state: "verified" }, env);

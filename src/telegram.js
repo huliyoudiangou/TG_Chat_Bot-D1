@@ -143,6 +143,8 @@ export async function registerCommands(env, { force = false } = {}) {
         { command: "doctor", description: "系统体检" },
         { command: "setup", description: "初始化/修复 Webhook" },
         { command: "reset", description: "重置用户验证" },
+        { command: "import_qa", description: "导入问答题库" },
+        { command: "clear_qa", description: "清空问答题库" },
         { command: "help", description: "帮助" }
       ],
       scope: { type: "chat", chat_id: id }

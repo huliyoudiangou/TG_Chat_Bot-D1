@@ -26,6 +26,7 @@ export const DEFAULTS = {
   // 验证：默认仅开启问答验证，开箱无需配置 Turnstile / reCAPTCHA 密钥
   enable_verify: "false",
   enable_qa_verify: "true",
+  qa_bank_enabled: "true",
   captcha_mode: "turnstile", // turnstile、recaptcha 或 geetest
   verif_q: "1+1=?\n提示：答案在简介中。",
   verif_a: "2",

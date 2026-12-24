@@ -42,6 +42,11 @@ export default {
       return Response.json({ ok: true });
     }
 
+    if (u.hostname === "api.telegram.org" && u.pathname.includes("/file/bot")) {
+      calls.push({ method: "downloadFile", url: u.href, body: {} });
+      return new Response(state.fileText || "[]", { status: 200, headers: { "Content-Type": "text/plain; charset=utf-8" } });
+    }
+
     if (u.hostname === "api.telegram.org") {
       const method = u.pathname.split("/").pop();
       const body = await req.json().catch(() => ({}));
@@ -57,6 +62,7 @@ export default {
 
       switch (method) {
         case "getMe": return Response.json({ ok: true, result: state.bot });
+        case "getFile": return Response.json({ ok: true, result: { file_id: body.file_id, file_path: "documents/bank.json" } });
         case "setWebhook":
           state.webhook = {
             url: body.url || "",

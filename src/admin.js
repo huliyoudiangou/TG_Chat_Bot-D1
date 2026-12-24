@@ -4,6 +4,10 @@ import {
   getBool,
   getCfg,
   getJsonCfg,
+  getPreviewQuestions,
+  getQuestionBankCount,
+  seedBuiltinQaManual,
+  clearQuestionBank,
   getUser,
   setCfg,
   sql,
@@ -121,7 +125,7 @@ export async function handleAdminReply(msg, env) {
   const text = msg.text || "";
 
   // 机器人管理命令绝不能作为用户回复被转发出去
-  if (/^\/(bind|doctor|setup|web|start|help|reset)(?:@[A-Za-z0-9_]+)?(?:\s|$)/i.test(text)) return;
+  if (/^\/(bind|doctor|setup|web|start|help|reset|import_qa|clear_qa)(?:@[A-Za-z0-9_]+)?(?:\s|$)/i.test(text)) return;
 
   const stateKey = `admin_state:${msg.from.id}`;
   const stateStr = await getCfg(stateKey, env);
@@ -229,18 +233,36 @@ export async function handleAdminConfig(cid, mid, type, key, val, env) {
           inline_keyboard: [
             [
               { text: "欢迎语", callback_data: "config:edit:welcome_msg" },
-              { text: "问题", callback_data: "config:edit:verif_q" },
-              { text: "答案", callback_data: "config:edit:verif_a" }
+              { text: "默认问题", callback_data: "config:edit:verif_q" },
+              { text: "默认答案", callback_data: "config:edit:verif_a" }
             ],
             [{ text: `验证码模式: ${statusText} (点击切换)`, callback_data: "config:rotate_mode" }],
             [{ text: `问题验证: ${qaOn ? "✅ 开启" : "❌ 关闭"}`, callback_data: `config:toggle:enable_qa_verify:${!qaOn}` }],
-            [{ text: "🔑 人机验证密钥（Bot 内直接填写）", callback_data: "config:menu:keys" }],
+            [{ text: "🔑 人机验证密钥", callback_data: "config:menu:keys" }, { text: "📚 问答题库", callback_data: "config:menu:qa" }],
             [back]
           ]
         });
       }
 
       if (key === "keys") return renderCaptchaKeysView(render, env, back);
+
+      if (key === "qa") {
+        const count = await getQuestionBankCount(env);
+        const bankOn = await getBool("qa_bank_enabled", env);
+        return render(
+          `📚 <b>问答题库管理</b>\n\n题库现有题目：<b>${count}</b> 道\n随机抽题模式：${bankOn ? "✅ 开启（每次从题库随机抽 1 题）" : "❌ 关闭（使用手动默认问题）"}\n\n` +
+            `💡 <b>导入题库</b>：私聊我发送\n<code>/import_qa [{"q":"1+3=?","a":"4"}]</code>\n也支持回复一段 JSON 消息或回复 <code>.json</code> 文件发送 <code>/import_qa</code>（不受 4096 字消息长度限制）。\n` +
+            `🧹 私聊发送 <code>/clear_qa</code> 可清空题库；题库为空时自动回退到「默认问题/默认答案」。`,
+          {
+            inline_keyboard: [
+              [{ text: bankOn ? "✅ 随机抽题：开启（点按关闭）" : "❌ 随机抽题：关闭（点按开启）", callback_data: `config:toggle:qa_bank_enabled:${!bankOn}` }],
+              [{ text: "🎲 随机预览 5 题", callback_data: "config:preview_qa" }, { text: "📥 恢复内置 50 题", callback_data: "config:seed_qa" }],
+              [{ text: "🗑 清空题库", callback_data: "config:clear_qa" }],
+              [{ text: "🔙 返回基础设置", callback_data: "config:menu:base" }, back]
+            ]
+          }
+        );
+      }
 
       if (key === "group") {
         const effective = await getAdminGroupId(env);
@@ -291,7 +313,52 @@ export async function handleAdminConfig(cid, mid, type, key, val, env) {
       await setCfg(key, val, env);
       if (key === "busy_mode") return handleAdminConfig(cid, mid, "menu", "busy", null, env);
       if (key === "enable_qa_verify") return handleAdminConfig(cid, mid, "menu", "base", null, env);
+      if (key === "qa_bank_enabled") return handleAdminConfig(cid, mid, "menu", "qa", null, env);
       return render("🛠 <b>过滤设置</b>", await getFilterKB(env));
+    }
+
+    if (type === "preview_qa") {
+      const rows = await getPreviewQuestions(env, 5);
+      if (!rows.length) {
+        return render("题库当前为空（可用 /import_qa 导入或点击恢复内置 50 题）。", {
+          inline_keyboard: [[{ text: "🔙 返回题库管理", callback_data: "config:menu:qa" }]]
+        });
+      }
+      const text = "🎲 随机预览（管理员可见答案）：\n\n" + rows.map((r, i) => {
+        let qText = r.question;
+        try {
+          if (qText.trim().startsWith("{")) {
+            const o = JSON.parse(qText);
+            if (o.type === "select") qText = `${o.text}（选项：${(o.options || []).join(" / ")}）`;
+          }
+        } catch {}
+        return `${i + 1}. ${qText}\n   答案：${r.answer}`;
+      }).join("\n\n");
+      await api(env.BOT_TOKEN, "sendMessage", { chat_id: cid, text });
+      return handleAdminConfig(cid, mid, "menu", "qa", null, env);
+    }
+
+    if (type === "seed_qa") {
+      const res = await seedBuiltinQaManual(env);
+      await api(env.BOT_TOKEN, "sendMessage", {
+        chat_id: cid,
+        text: `📥 内置题补充完成：新加入 ${res.added} 道，已存在跳过 ${res.duplicates} 道。当前题库共 ${res.total} 道。`
+      }).catch(() => {});
+      return handleAdminConfig(cid, mid, "menu", "qa", null, env);
+    }
+
+    if (type === "clear_qa") {
+      return render("⚠️ 确定要清空整个问答题库吗？\n清空后不会自动重灌内置题（除非你手动点击恢复）。题库为空时问答验证回退到默认问题。", {
+        inline_keyboard: [
+          [{ text: "⚠️ 确认清空题库", callback_data: "config:clear_qa_yes" }],
+          [{ text: "取消", callback_data: "config:menu:qa" }]
+        ]
+      });
+    }
+
+    if (type === "clear_qa_yes") {
+      await clearQuestionBank(env);
+      return handleAdminConfig(cid, mid, "menu", "qa", null, env);
     }
 
     if (type === "cl") {
