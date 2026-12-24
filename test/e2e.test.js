@@ -313,7 +313,7 @@ test("开启人机验证后旧的 QA 待答状态不能直接答题绕过，完�
   const nonce = JSON.parse(u.user_info_json).verify_nonce;
   assert.ok(nonce);
 
-  // 模拟第三方 captcha 通过后的回调 -> 进入带 qa_after_captcha 标记的问答状态
+  // 旧缓存页面（未请求 GET /verify、未下发 qa_shown_on_page）：兼容回退到 Bot 聊天内继续答题
   const sub = await h.fetch("/submit_token", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -527,20 +527,29 @@ test("Bot 面板内两步填写验证密钥：自动撤回 Secret、打码展示
   assert.equal(vPage.status, 200);
   const vHtml = await vPage.text();
   assert.ok(vHtml.includes(`data-sitekey="${siteKey}"`), "验证页应使用 D1 中 Bot 保存的 Site Key");
+  assert.ok(vHtml.includes('id="q-title"') && vHtml.includes("提交验证"), "验证页应同时包含上方人机验证与下方问答题区");
 
-  // 提交第三方验证码（Mock Turnstile 验证成功）-> 进入问答 -> 答对 verified
+  // 刷新页面复用同一道题，避免题目中途变化
+  const info1 = JSON.parse((await d1.prepare("SELECT user_info_json FROM users WHERE user_id='888'").first()).user_info_json);
+  assert.equal(info1.qa_shown_on_page, true);
+  assert.ok(!vHtml.includes("qa_expected"), "正确答案不得以会话字段形式下发到前端 HTML");
+  await h.fetch(`/verify?user_id=888&nonce=${nonce}`);
+  const info2 = JSON.parse((await d1.prepare("SELECT user_info_json FROM users WHERE user_id='888'").first()).user_info_json);
+  assert.equal(info2.qa_expected, info1.qa_expected);
+
+  // 一页式提交：人机验证 + 答案一起提交 -> 直接 verified
   const sub = await h.fetch("/submit_token", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       token: "ok-token",
+      answer: info1.qa_expected,
       userId: "888",
       nonce,
       initData: signInitData({ id: 888, first_name: "U888" })
     })
   });
   assert.equal(sub.status, 200);
-  await answerCurrentQa(h, 888, 960008);
   uRow = await d1.prepare("SELECT user_state FROM users WHERE user_id='888'").first();
   assert.equal(uRow.user_state, "verified");
 });
@@ -597,8 +606,39 @@ test("极验 GeeTest 4.0：Bot 内填 captcha_id/captcha_key、轮换切换、�
   assert.ok(vHtml.includes("initGeetest4"));
   assert.ok(vHtml.includes(gtId));
 
-  // 正确签名 -> 通过二次校验（默认 QA 仍开着则进入待答状态）
+  // 一页式合并页面断言：人机验证在上、题目在下
+  assert.ok(vHtml.includes('id="q-title"') && vHtml.includes('id="submit-btn"'));
+  const info999 = JSON.parse((await d1.prepare("SELECT user_info_json FROM users WHERE user_id='999'").first()).user_info_json);
+  assert.equal(info999.qa_shown_on_page, true);
+
   const genTime = String(Math.floor(Date.now() / 1000));
+
+  // 先故意答错：直接拒绝且不消耗极验 pass_token，nonce 也保留，前端可只改答案再提交
+  const wrongSub = await h.fetch("/submit_token", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      lot_number: "lot_wrong_unused",
+      captcha_output: "captcha_output_demo",
+      pass_token: "pass_token_demo",
+      gen_time: genTime,
+      answer: "绝对错误答案XYZ_987",
+      userId: "999",
+      nonce,
+      initData: signInitData({ id: 999, first_name: "U999" })
+    })
+  });
+  assert.equal(wrongSub.status, 400);
+  const wrongJson = await wrongSub.json();
+  assert.equal(wrongJson.success, false);
+  assert.equal(wrongJson.needCaptchaReset, false);
+  assert.ok(String(wrongJson.msg).includes("答案错误"));
+  st = await h.mockState();
+  assert.equal(st.calls.filter(c => c.method === "geetest_validate").length, 0, "答错时不应浪费调用极验二次校验接口");
+  const afterWrongInfo = JSON.parse((await d1.prepare("SELECT user_info_json FROM users WHERE user_id='999'").first()).user_info_json);
+  assert.equal(afterWrongInfo.verify_nonce, nonce, "答错不应消费 nonce");
+
+  // 改成正确答案后一次提交：同时通过极验 + 题库 -> verified
   const goodSub = await h.fetch("/submit_token", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -607,6 +647,7 @@ test("极验 GeeTest 4.0：Bot 内填 captcha_id/captcha_key、轮换切换、�
       captcha_output: "captcha_output_demo",
       pass_token: "pass_token_demo",
       gen_time: genTime,
+      answer: info999.qa_expected,
       userId: "999",
       nonce,
       initData: signInitData({ id: 999, first_name: "U999" })
@@ -617,19 +658,21 @@ test("极验 GeeTest 4.0：Bot 内填 captcha_id/captcha_key、轮换切换、�
 
   st = await h.mockState();
   const gtCalls = st.calls.filter(c => c.method === "geetest_validate");
-  assert.equal(gtCalls.length, 1, "应调用极验二次校验接口");
+  assert.equal(gtCalls.length, 1, "只有答对后才调用极验二次校验接口");
   assert.ok(gtCalls[0].url.includes("captcha_id=" + gtId));
   assert.match(gtCalls[0].body.sign_token, /^[0-9a-f]{64}$/);
 
   u = await d1.prepare("SELECT user_state, user_info_json FROM users WHERE user_id='999'").first();
-  assert.equal(u.user_state, "pending_verification");
-  assert.equal(JSON.parse(u.user_info_json).qa_after_captcha, true);
+  assert.equal(u.user_state, "verified");
 
-  // 另一个用户：极验返回 result=fail 时不应放行
+  // 另一个用户：人机验证结果 result=fail 时（即使答案正确）也不应放行
   await h.mockPatch({ geetestForceResult: "fail", geetestReason: "pass_token expire" });
   await h.webhook(privateMsg(998, "/start", 970008));
+  const u998nonce = JSON.parse((await d1.prepare("SELECT user_info_json FROM users WHERE user_id='998'").first()).user_info_json).verify_nonce;
+  await h.fetch(`/verify?user_id=998&nonce=${u998nonce}`);
   const u998 = await d1.prepare("SELECT user_info_json FROM users WHERE user_id='998'").first();
-  const nonce998 = JSON.parse(u998.user_info_json).verify_nonce;
+  const info998 = JSON.parse(u998.user_info_json);
+  const nonce998 = info998.verify_nonce;
   const badSub = await h.fetch("/submit_token", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -638,6 +681,7 @@ test("极验 GeeTest 4.0：Bot 内填 captcha_id/captcha_key、轮换切换、�
       captcha_output: "captcha_output_demo",
       pass_token: "pass_token_demo",
       gen_time: genTime,
+      answer: info998.qa_expected,
       userId: "998",
       nonce: nonce998,
       initData: signInitData({ id: 998, first_name: "U998" })

@@ -249,12 +249,15 @@ export async function handleAdminConfig(cid, mid, type, key, val, env) {
       if (key === "qa") {
         const count = await getQuestionBankCount(env);
         const bankOn = await getBool("qa_bank_enabled", env);
+        const qaOn = await getBool("enable_qa_verify", env);
         return render(
-          `📚 <b>问答题库管理</b>\n\n题库现有题目：<b>${count}</b> 道\n随机抽题模式：${bankOn ? "✅ 开启（每次从题库随机抽 1 题）" : "❌ 关闭（使用手动默认问题）"}\n\n` +
+          `📚 <b>问答题库管理</b>\n\n题库现有题目：<b>${count}</b> 道\n随机抽题模式：${bankOn ? "✅ 开启（每次从题库随机抽 1 题）" : "❌ 关闭（使用手动默认问题）"}\n问题验证总开关：${qaOn ? "✅ 开启" : "❌ 关闭"}${!qaOn ? "\n⚠️ <b>注意：「问题验证」总开关处于关闭状态，所以题库不会出题！</b>" : ""}\n\n` +
+            `${!qaOn ? "👇 点击下方按钮一键开启问题验证与题库抽题：\n\n" : ""}` +
             `💡 <b>导入题库</b>：私聊我发送\n<code>/import_qa [{"q":"1+3=?","a":"4"}]</code>\n也支持回复一段 JSON 消息或回复 <code>.json</code> 文件发送 <code>/import_qa</code>（不受 4096 字消息长度限制）。\n` +
             `🧹 私聊发送 <code>/clear_qa</code> 可清空题库；题库为空时自动回退到「默认问题/默认答案」。`,
           {
             inline_keyboard: [
+              ...(!qaOn ? [[{ text: "👉 一键开启「问题验证」总开关与题库", callback_data: "config:qa_master_on" }]] : []),
               [{ text: bankOn ? "✅ 随机抽题：开启（点按关闭）" : "❌ 随机抽题：关闭（点按开启）", callback_data: `config:toggle:qa_bank_enabled:${!bankOn}` }],
               [{ text: "🎲 随机预览 5 题", callback_data: "config:preview_qa" }, { text: "📥 恢复内置 50 题", callback_data: "config:seed_qa" }],
               [{ text: "🗑 清空题库", callback_data: "config:clear_qa" }],
@@ -309,8 +312,16 @@ export async function handleAdminConfig(cid, mid, type, key, val, env) {
       }
     }
 
+    if (type === "qa_master_on") {
+      await setCfg("enable_qa_verify", "true", env);
+      await setCfg("qa_bank_enabled", "true", env);
+      return handleAdminConfig(cid, mid, "menu", "qa", null, env);
+    }
+
     if (type === "toggle") {
       await setCfg(key, val, env);
+      // 开启题库随机抽题时同步开启「问题验证」总开关，避免只开题库不出题的误解
+      if (key === "qa_bank_enabled" && val === "true") await setCfg("enable_qa_verify", "true", env);
       if (key === "busy_mode") return handleAdminConfig(cid, mid, "menu", "busy", null, env);
       if (key === "enable_qa_verify") return handleAdminConfig(cid, mid, "menu", "base", null, env);
       if (key === "qa_bank_enabled") return handleAdminConfig(cid, mid, "menu", "qa", null, env);

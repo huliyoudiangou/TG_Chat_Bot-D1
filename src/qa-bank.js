@@ -1,4 +1,4 @@
-import { getBool, getCfg, getRandomBankQuestion, updUser } from "./db.js";
+import { getBool, getCfg, getRandomBankQuestion, getUser, updUser } from "./db.js";
 import { api } from "./telegram.js";
 
 const LETTERS = "ABCDEFGH";
@@ -44,16 +44,59 @@ export function buildSessionFromRow(row) {
     const shuffled = shuffle(opts);
     const optionLines = shuffled.map((o, i) => `${LETTERS[i]}. ${o}`).join("\n");
     return {
+      prompt: sel.text.trim(),
+      displayOptions: shuffled,
       questionText: `${sel.text.trim()}\n\n${optionLines}\n\n（直接回复选项字母或选项内容均可）`,
       expected,
       options: shuffled
     };
   }
+  const plainPrompt = String(row.question || "").trim();
   return {
-    questionText: String(row.question || "").trim(),
+    prompt: plainPrompt,
+    displayOptions: null,
+    questionText: plainPrompt,
     expected: String(row.answer ?? "").trim(),
     options: null
   };
+}
+
+// 在 /verify 页面打开时抽一道题并绑定 expected_answer（页面只展示题干与选项，绝不下发正确答案）
+// 刷新页面时复用同一道题，避免用户看到题目中途变化；点提交才消费 nonce 和验证状态
+export async function preparePageQaForUser(userId, env) {
+  const u = await getUser(userId, env);
+  const info = u.user_info || {};
+  if (info.qa_shown_on_page && info.qa_page_prompt && info.qa_expected !== undefined && info.qa_expected !== "") {
+    return {
+      prompt: String(info.qa_page_prompt),
+      displayOptions: Array.isArray(info.qa_page_display_options) ? info.qa_page_display_options : null
+    };
+  }
+
+  const bankOn = await getBool("qa_bank_enabled", env);
+  const row = bankOn ? await getRandomBankQuestion(env) : null;
+  let s;
+  if (row) {
+    s = buildSessionFromRow(row);
+  } else {
+    s = {
+      prompt: String(await getCfg("verif_q", env)),
+      displayOptions: null,
+      expected: String(await getCfg("verif_a", env)).trim()
+    };
+  }
+
+  await updUser(userId, {
+    user_info: {
+      qa_expected: s.expected,
+      qa_options: s.displayOptions,
+      qa_shown_on_page: true,
+      qa_page_prompt: s.prompt,
+      qa_page_display_options: s.displayOptions
+    }
+  }, env);
+
+  return { prompt: s.prompt, displayOptions: s.displayOptions };
 }
 
 // 给用户抽取并下发一道问答，同时把 expected_answer 与该会话绑定（避免并发抽题/改配置导致对错串题）
@@ -79,7 +122,10 @@ export async function assignQaQuestion(userId, env, { afterCaptcha = false } = {
     user_info: {
       qa_expected: session.expected,
       qa_options: session.options,
-      qa_after_captcha: !!afterCaptcha
+      qa_after_captcha: !!afterCaptcha,
+      qa_shown_on_page: false,
+      qa_page_prompt: "",
+      qa_page_display_options: null
     }
   }, env);
 
