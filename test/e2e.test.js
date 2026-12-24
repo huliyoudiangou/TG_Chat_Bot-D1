@@ -226,7 +226,7 @@ test("人机验证缺密钥时绝不静默放行用户，面板轮换只选已�
     }
   });
   st = await h.mockState();
-  assert.ok(st.calls.some(c => c.method === "editMessageText" && String(c.body.text).includes("尚未配置 Turnstile 或 reCAPTCHA 密钥")));
+  assert.ok(st.calls.some(c => c.method === "editMessageText" && String(c.body.text).includes("尚未配置 Turnstile、reCAPTCHA 或极验 GeeTest 密钥")));
 
   const cfg = await (await h.db()).prepare("SELECT value FROM config WHERE key='enable_verify'").first();
   assert.equal(cfg.value, "false");
@@ -535,4 +535,107 @@ test("Bot 面板内两步填写验证密钥：自动撤回 Secret、打码展示
   await h.webhook(privateMsg(888, "2", 960008));
   uRow = await d1.prepare("SELECT user_state FROM users WHERE user_id='888'").first();
   assert.equal(uRow.user_state, "verified");
+});
+
+test("极验 GeeTest 4.0：Bot 内填 captcha_id/captcha_key、轮换切换、加载 gt4.js、HMAC 二次校验与拒绝场景", async t => {
+  const gtId = "647f5ed2ed8acb4be36784e01556bb71";
+  const gtKey = "b09a7aafbfd83f73b35a9b530d0337bf";
+  const h = await startHarness(); // 无任何 GEETEST Secrets
+  t.after(() => h.close());
+  await h.setup();
+  await h.mockPatch({ geetestCaptchaId: gtId, geetestCaptchaKey: gtKey });
+
+  const click = (data, updateId) => h.webhook({
+    update_id: updateId,
+    callback_query: {
+      id: `cbt${updateId}`,
+      from: { id: 111, first_name: "Admin" },
+      data,
+      message: { message_id: 70, chat: { id: 111, type: "private" } }
+    }
+  });
+
+  // 面板两步录入
+  await click("config:setup_captcha:geetest", 970001);
+  await h.webhook(privateMsg(111, gtId, 970002));
+  await h.webhook(privateMsg(111, gtKey, 970003));
+  const d1 = await h.db();
+  assert.equal((await d1.prepare("SELECT value FROM config WHERE key='geetest_captcha_id'").first()).value, gtId);
+  assert.equal((await d1.prepare("SELECT value FROM config WHERE key='geetest_captcha_key'").first()).value, gtKey);
+
+  // 一键开启极验
+  await click("config:enable_captcha:geetest", 970004);
+  assert.equal((await d1.prepare("SELECT value FROM config WHERE key='captcha_mode'").first()).value, "geetest");
+  assert.equal((await d1.prepare("SELECT value FROM config WHERE key='enable_verify'").first()).value, "true");
+
+  // 只有极验已配置时，模式轮换在 极验 <-> 关闭 之间切换且标签正确
+  await click("config:rotate_mode", 970005);
+  assert.equal((await d1.prepare("SELECT value FROM config WHERE key='enable_verify'").first()).value, "false");
+  await click("config:rotate_mode", 970006);
+  assert.equal((await d1.prepare("SELECT value FROM config WHERE key='enable_verify'").first()).value, "true");
+  let st = await h.mockState();
+  assert.ok(st.calls.some(c => String(c.body.text || "").includes("已切换: 极验 GeeTest 4.0")));
+
+  // 普通用户验证页加载官方 gt4.js 且 CSP 放行 geetest 域名
+  await h.webhook(privateMsg(999, "/start", 970007));
+  let u = await d1.prepare("SELECT user_state, user_info_json FROM users WHERE user_id='999'").first();
+  assert.equal(u.user_state, "pending_turnstile");
+  const nonce = JSON.parse(u.user_info_json).verify_nonce;
+  const vRes = await h.fetch(`/verify?user_id=999&nonce=${nonce}`);
+  assert.equal(vRes.status, 200);
+  assert.ok((vRes.headers.get("content-security-policy") || "").includes("https://*.geetest.com"));
+  const vHtml = await vRes.text();
+  assert.ok(vHtml.includes("https://static.geetest.com/v4/gt4.js"));
+  assert.ok(vHtml.includes("initGeetest4"));
+  assert.ok(vHtml.includes(gtId));
+
+  // 正确签名 -> 通过二次校验（默认 QA 仍开着则进入待答状态）
+  const genTime = String(Math.floor(Date.now() / 1000));
+  const goodSub = await h.fetch("/submit_token", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      lot_number: "lot_good_0001",
+      captcha_output: "captcha_output_demo",
+      pass_token: "pass_token_demo",
+      gen_time: genTime,
+      userId: "999",
+      nonce,
+      initData: signInitData({ id: 999, first_name: "U999" })
+    })
+  });
+  assert.equal(goodSub.status, 200, await goodSub.clone().text());
+  assert.equal((await goodSub.json()).success, true);
+
+  st = await h.mockState();
+  const gtCalls = st.calls.filter(c => c.method === "geetest_validate");
+  assert.equal(gtCalls.length, 1, "应调用极验二次校验接口");
+  assert.ok(gtCalls[0].url.includes("captcha_id=" + gtId));
+  assert.match(gtCalls[0].body.sign_token, /^[0-9a-f]{64}$/);
+
+  u = await d1.prepare("SELECT user_state, user_info_json FROM users WHERE user_id='999'").first();
+  assert.equal(u.user_state, "pending_verification");
+  assert.equal(JSON.parse(u.user_info_json).qa_after_captcha, true);
+
+  // 另一个用户：极验返回 result=fail 时不应放行
+  await h.mockPatch({ geetestForceResult: "fail", geetestReason: "pass_token expire" });
+  await h.webhook(privateMsg(998, "/start", 970008));
+  const u998 = await d1.prepare("SELECT user_info_json FROM users WHERE user_id='998'").first();
+  const nonce998 = JSON.parse(u998.user_info_json).verify_nonce;
+  const badSub = await h.fetch("/submit_token", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      lot_number: "lot_bad_0002",
+      captcha_output: "captcha_output_demo",
+      pass_token: "pass_token_demo",
+      gen_time: genTime,
+      userId: "998",
+      nonce: nonce998,
+      initData: signInitData({ id: 998, first_name: "U998" })
+    })
+  });
+  assert.equal(badSub.status, 400);
+  const row998 = await d1.prepare("SELECT user_state FROM users WHERE user_id='998'").first();
+  assert.equal(row998.user_state, "pending_turnstile", "极验返回失败不得标记已验证");
 });

@@ -13,7 +13,7 @@ import {
 } from "./db.js";
 import { isAuthAdmin, isPrimaryAdmin } from "./auth.js";
 import { api, getPublicBaseUrl, registerCommands } from "./telegram.js";
-import { getCaptchaKeys, verifyAnswer } from "./verify.js";
+import { getCaptchaKeys, getCaptchaMeta, normalizeCaptchaMode, verifyAnswer } from "./verify.js";
 import { handleEdit, manageBlacklist, relayToTopic } from "./relay.js";
 import { handleAdminConfig, handleAdminInput, handleAdminReply, handleCallback } from "./admin.js";
 import { buildDoctorKeyboard, collectDiagnostics, formatDoctorHtml, getWebSetupUrl } from "./setup.js";
@@ -361,11 +361,12 @@ async function sendStart(id, msg, env, baseUrl) {
   const qaOn = await getBool("enable_qa_verify", env);
 
   if (vOn) {
-    const mode = (await getCfg("captcha_mode", env)) === "recaptcha" ? "recaptcha" : "turnstile";
+    const mode = normalizeCaptchaMode(await getCfg("captcha_mode", env));
+    const meta = getCaptchaMeta(mode);
     const { siteKey, secretKey } = await getCaptchaKeys(env, mode);
     if (!siteKey || !secretKey || !url.startsWith("https://")) {
       const reason = !siteKey || !secretKey
-        ? `开启了 ${mode} 人机验证，但缺少 SITE_KEY / SECRET_KEY`
+        ? `开启了 ${meta.label} 人机验证，但缺少 ${meta.publicLabel} / ${meta.secretLabel}`
         : "Worker 公网 HTTPS 地址不可用，无法加载 Mini App 验证页";
       // 安全兜底：配置缺失时提示重试并告警主管理员，绝不静默把用户标记为已验证
       if (acquireLocalLock("captcha_config_alert", 3_600_000)) {

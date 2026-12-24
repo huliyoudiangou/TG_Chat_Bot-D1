@@ -99,7 +99,34 @@ export default {
       }
     }
 
+    if (u.hostname === "gcaptcha4.geetest.com") {
+      const form = new URLSearchParams(await req.text());
+      const params = {};
+      for (const [k, v] of form.entries()) params[k] = v;
+      calls.push({ method: "geetest_validate", url: u.href, body: params });
+
+      let sigOk = true;
+      if (state.geetestCaptchaKey) {
+        const keyBytes = new TextEncoder().encode(state.geetestCaptchaKey);
+        const msgBytes = new TextEncoder().encode(params.lot_number || "");
+        const ck = await crypto.subtle.importKey("raw", keyBytes, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+        const digest = new Uint8Array(await crypto.subtle.sign("HMAC", ck, msgBytes));
+        const hex = Array.from(digest).map(b => b.toString(16).padStart(2, "0")).join("");
+        sigOk = hex === params.sign_token && u.searchParams.get("captcha_id") === state.geetestCaptchaId;
+      }
+      const pass = sigOk && state.geetestForceResult !== "fail" && state.geetestReason !== "bypass status";
+      return Response.json({
+        status: state.geetestHttpStatusField || "success",
+        result: pass ? "success" : "fail",
+        reason: pass ? "" : state.geetestReason || (sigOk ? "mock rejected" : "mock invalid sign_token"),
+        captcha_args: {}
+      });
+    }
+
     if (u.hostname.includes("challenges.cloudflare.com") || u.hostname.includes("google.com")) {
+      const ct = req.headers.get("content-type") || "";
+      const raw = await req.text();
+      calls.push({ method: "captcha_siteverify", host: u.hostname, contentType: ct, raw });
       return Response.json({ success: true });
     }
     return new Response("Unexpected outbound URL: " + u.href, { status: 502 });

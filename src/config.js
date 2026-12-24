@@ -26,7 +26,7 @@ export const DEFAULTS = {
   // 验证：默认仅开启问答验证，开箱无需配置 Turnstile / reCAPTCHA 密钥
   enable_verify: "false",
   enable_qa_verify: "true",
-  captcha_mode: "turnstile", // turnstile 或 recaptcha
+  captcha_mode: "turnstile", // turnstile、recaptcha 或 geetest
   verif_q: "1+1=?\n提示：答案在简介中。",
   verif_a: "2",
   // 验证码密钥：优先读 D1 中 Bot 面板保存的值，其次回退到同名环境变量 / Secrets
@@ -34,6 +34,8 @@ export const DEFAULTS = {
   turnstile_secret_key: "",
   recaptcha_site_key: "",
   recaptcha_secret_key: "",
+  geetest_captcha_id: "",
+  geetest_captcha_key: "",
 
   // 风控
   block_threshold: "5",

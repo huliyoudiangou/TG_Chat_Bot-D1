@@ -119,30 +119,37 @@
 
 ---
 
-## 🔐 选配：开启 Turnstile 或 Google reCAPTCHA
+## 🔐 选配：开启 Turnstile、Google reCAPTCHA 或极验 GeeTest 4.0
 
-默认配置是 `enable_verify=false`、`enable_qa_verify=true`（只问答题）。如果要开启人机验证码，**密钥可以直接在 Telegram Bot 里填，不用去 Cloudflare 添加 Secrets**。
+默认配置是 `enable_verify=false`、`enable_qa_verify=true`（只问答题）。如果要开启人机验证码，支持三家服务：**Cloudflare Turnstile**、**Google reCAPTCHA v2**、**极验行为验证 4.0（GeeTest GT4）**。密钥可以直接在 Telegram Bot 里填，不用去 Cloudflare 添加 Secrets。
 
 ### 方式 A：直接在 Bot 面板里填密钥（推荐）
 
-1. 私聊机器人 `/start` → **📝 基础** → **🔑 人机验证密钥（Bot 内直接填写）**（面板里也有直达 Turnstile / reCAPTCHA 创建后台的链接按钮）；
-2. 到 Turnstile 后台创建站点（Managed 模式）时，**Hostname 必须填面板里提示的那个 Worker 域名**（如 `xxx.workers.dev`，不带 `https://`），拿到 Site Key 和 Secret Key；
-3. 回到 Bot 点 **📝 填写 Turnstile**（或 reCAPTCHA）：
-   - 第 1 条消息发送 **Site Key**；
-   - 第 2 条消息发送 **Secret Key**——收到后 Bot 会**自动尝试撤回这条含密钥的消息**，只给你看打码后的首尾几位；
+1. 私聊机器人 `/start` → **📝 基础** → **🔑 人机验证密钥（Bot 内直接填写）**（面板里有各平台后台链接按钮）；
+2. 获取对应平台的两个值：
+   - **Turnstile**：后台 Add site（Managed 模式）时 **Hostname 必须填 Worker 域名**（如 `xxx.workers.dev`，不带 `https://`），拿到 `Site Key` 和 `Secret Key`；
+   - **reCAPTCHA v2**：创建 Checkbox 站点并加白域名，拿到 `Site Key` 和 `Secret Key`；
+   - **极验 GeeTest 4.0**：在极验业务后台开通「行为验」产品 → 创建「业务模块」（**应用地址请填你的 Worker 公网地址**，如 `https://xxx.workers.dev`）→ 新增客户端为 **Web/H5** 的业务场景，拿到 **`captcha_id`（验证 ID）** 和 **`captcha_key`（验证私钥）**。极验后台也有「🌐 极验 4.0 业务后台登录」直达按钮。
+     > 注意：本功能接入的是 **极验 4.0 规范**，不是旧版 3.0（3.0 的 `challenge`/`validate`/`seccode` 参数不通用）。极验 4.0 商业账号按官方说明需注册申请开通，具体免费额度/试用政策以极验官网为准。
+3. 回到 Bot 点击对应的 **📝 按钮**：
+   - 第 1 条消息发送公开 ID（`Site Key` 或 `captcha_id`）；
+   - 第 2 条消息发送私钥（`Secret Key` 或 `captcha_key`）——收到后 Bot 会**自动尝试撤回这条含密钥的消息**，只显示打码后的首尾几位；
 4. 密钥保存在 D1 `config` 表中。点确认消息下方的 **✅ 立即开启此验证码**（或在密钥页点「启用」）即可生效，无需改环境变量、无需重新部署。
 
 其他细节：
 
 - 优先级：**D1 中 Bot 保存的值 → 同名环境变量 Secrets 回退**。密钥页也提供「清除 Bot 内保存的密钥」按钮。
-- 面板**只会在「已配齐密钥（含 D1 里的）的模式」与「关闭」之间轮换**，不会误切到缺密钥模式。若开启后缺密钥或域名不匹配，Bot 不会静默放行用户，管理员可用 `/doctor` 查看检查项。
+- 面板「验证码模式」会在**所有已配齐密钥的平台**（Turnstile → reCAPTCHA → 极验 → 关闭）之间轮换，不会误切到缺密钥模式。
+- 极验服务端二次校验严格按官方 4.0 规范计算 `HMAC-SHA256(captcha_key, lot_number)` 并请求 `https://gcaptcha4.geetest.com/validate`，只有 `status=success`、`result=success` 且 `reason` 不为 `bypass status` 才判定通过；失败或极验服务异常时不会放行用户。
+- 验证失败时前端会自动重置对应平台的验证组件，方便用户重试。管理员可用 `/doctor` 查看密钥配置状态。
 
 ### 方式 B：通过 Cloudflare Secrets 配置（同样兼容）
 
-1. 在 Turnstile（或 Google reCAPTCHA v2 Checkbox）后台创建站点，允许域名填 Worker 域名；
+1. 在对应平台后台创建好应用，允许域名/应用地址填 Worker 地址；
 2. 在 Worker → **Settings → Variables and Secrets** 添加 Secret：
    - Turnstile：`TURNSTILE_SITE_KEY` + `TURNSTILE_SECRET_KEY`
    - reCAPTCHA：`RECAPTCHA_SITE_KEY` + `RECAPTCHA_SECRET_KEY`
+   - 极验 4.0：`GEETEST_CAPTCHA_ID` + `GEETEST_CAPTCHA_KEY`
 3. 私聊机器人 `/start` → **基础 → 验证码模式** 点击切换即可。
 
 ---
@@ -223,9 +230,10 @@ npx wrangler d1 export TG_BOT_DB --remote --output backup.sql
 | `SETUP_TOKEN` | 不设置 | 可选额外口令。设置后网页初始化/体检 API 必须提供此口令 |
 | `ENABLE_VERIFY` | `"false"` | 首次初始化时数据库尚无配置行的默认值；建议在面板里改 |
 | `ENABLE_QA_VERIFY` | `"true"` | 问答验证默认开关（同上，面板修改后存 D1） |
-| `CAPTCHA_MODE` | `"turnstile"` | 可选 `turnstile` 或 `recaptcha` |
-| `TURNSTILE_SITE_KEY` / `TURNSTILE_SECRET_KEY` | 空 | Turnstile 密钥对（必须成对） |
-| `RECAPTCHA_SITE_KEY` / `RECAPTCHA_SECRET_KEY` | 空 | reCAPTCHA v2 密钥对（必须成对） |
+| `CAPTCHA_MODE` | `"turnstile"` | 可选 `turnstile`、`recaptcha` 或 `geetest` |
+| `TURNSTILE_SITE_KEY` / `TURNSTILE_SECRET_KEY` | 空 | Turnstile 密钥对（必须成对；也可在 Bot 面板填） |
+| `RECAPTCHA_SITE_KEY` / `RECAPTCHA_SECRET_KEY` | 空 | reCAPTCHA v2 密钥对（必须成对；也可在 Bot 面板填） |
+| `GEETEST_CAPTCHA_ID` / `GEETEST_CAPTCHA_KEY` | 空 | 极验 4.0 的 `captcha_id` 与 `captcha_key`（可在 Bot 面板直接填） |
 
 常用欢迎语、问答题目/答案、屏蔽词等都在 Telegram 控制面板修改，无需改环境变量。
 

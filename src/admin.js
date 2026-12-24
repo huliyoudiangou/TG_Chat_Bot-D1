@@ -12,7 +12,7 @@ import {
 import { isAuthAdmin, isPrimaryAdmin } from "./auth.js";
 import { api, getPublicBaseUrl } from "./telegram.js";
 import { manageBlacklist } from "./relay.js";
-import { getCaptchaKeys } from "./verify.js";
+import { allCaptchaConfigKeys, getCaptchaKeys, getCaptchaMeta, normalizeCaptchaMode } from "./verify.js";
 import { buildDoctorKeyboard, collectDiagnostics, formatDoctorHtml, getWebSetupUrl } from "./setup.js";
 import { escapeHTML, getBtns, getUMeta, maskSecret, safeParse } from "./utils.js";
 
@@ -219,11 +219,11 @@ export async function handleAdminConfig(cid, mid, type, key, val, env) {
       }
 
       if (key === "base") {
-        const mode = await getCfg("captcha_mode", env);
+        const mode = normalizeCaptchaMode(await getCfg("captcha_mode", env));
         const captchaOn = await getBool("enable_verify", env);
         const qaOn = await getBool("enable_qa_verify", env);
         let statusText = "❌ 已关闭";
-        if (captchaOn) statusText = mode === "recaptcha" ? "Google reCAPTCHA" : "Cloudflare Turnstile";
+        if (captchaOn) statusText = getCaptchaMeta(mode).label;
 
         return render(`<b>基础配置</b>\n验证码模式: ${statusText}\n问题验证: ${qaOn ? "✅ 开启" : "❌ 关闭"}`, {
           inline_keyboard: [
@@ -328,12 +328,12 @@ export async function handleAdminConfig(cid, mid, type, key, val, env) {
     }
 
     if (type === "setup_captcha") {
-      const capMode = key === "recaptcha" ? "recaptcha" : "turnstile";
-      const label = capMode === "recaptcha" ? "Google reCAPTCHA v2" : "Cloudflare Turnstile";
+      const capMode = normalizeCaptchaMode(key);
+      const meta = getCaptchaMeta(capMode);
       await setCfg(`admin_state:${cid}`, JSON.stringify({ action: "input", key: "captcha_pair_input", mode: capMode, step: "site" }), env);
       return api(env.BOT_TOKEN, "sendMessage", {
         chat_id: cid,
-        text: `📝 ${label} 密钥配置（第 1/2 步）\n\n请直接粘贴发送 Site Key（站点密钥）。\n完成后我会再请你发 Secret Key。\n发送 /cancel 可取消。`
+        text: `📝 ${meta.label} 密钥配置（第 1/2 步）\n\n请直接粘贴发送 ${meta.publicLabel}${capMode === "geetest" ? "（验证 ID）" : "（站点密钥）"}。\n完成后我会再请你发 ${meta.secretLabel}。\n发送 /cancel 可取消。`
       });
     }
 
@@ -343,24 +343,22 @@ export async function handleAdminConfig(cid, mid, type, key, val, env) {
     }
 
     if (type === "cl_captcha_keys") {
-      for (const k of ["turnstile_site_key", "turnstile_secret_key", "recaptcha_site_key", "recaptcha_secret_key"]) {
-        await deleteCfg(k, env);
-      }
+      for (const k of allCaptchaConfigKeys()) await deleteCfg(k, env);
       return handleAdminConfig(cid, mid, "menu", "keys", null, env);
     }
 
     if (type === "enable_captcha") {
-      const capMode = key === "recaptcha" ? "recaptcha" : "turnstile";
-      const label = capMode === "recaptcha" ? "Google reCAPTCHA" : "Cloudflare Turnstile";
+      const capMode = normalizeCaptchaMode(key);
+      const meta = getCaptchaMeta(capMode);
       const { siteKey, secretKey } = await getCaptchaKeys(env, capMode);
       if (!siteKey || !secretKey) {
-        return render(`⚠️ ${label} 的 Site Key 或 Secret Key 还未配齐，请先点击填写。`, {
+        return render(`⚠️ ${meta.label} 的 ${meta.publicLabel} 或 ${meta.secretLabel} 还未配齐，请先点击填写。`, {
           inline_keyboard: [[{ text: "🔙 返回密钥设置", callback_data: "config:menu:keys" }]]
         });
       }
       await setCfg("captcha_mode", capMode, env);
       await setCfg("enable_verify", "true", env);
-      return render(`✅ <b>已开启 ${label} 人机验证</b>\n\n密钥读取自 D1 配置（或 Secrets 回退）。建议用普通小号发 /start 测试一次验证页。`, {
+      return render(`✅ <b>已开启 ${meta.label} 人机验证</b>\n\n密钥读取自 D1 配置（或 Secrets 回退）。建议用普通小号发 /start 测试一次验证页。`, {
         inline_keyboard: [
           [{ text: "📝 基础设置", callback_data: "config:menu:base" }, { text: "🔑 密钥管理", callback_data: "config:menu:keys" }]
         ]
@@ -369,13 +367,13 @@ export async function handleAdminConfig(cid, mid, type, key, val, env) {
 
     if (type === "rotate_mode") {
       // 只轮换“已配置完整密钥的验证码模式”与“关闭”，杜绝切到缺密钥模式把用户卡住
-      const currentMode = (await getCfg("captcha_mode", env)) === "recaptcha" ? "recaptcha" : "turnstile";
+      const currentMode = normalizeCaptchaMode(await getCfg("captcha_mode", env));
       const isEnabled = await getBool("enable_verify", env);
       const options = [];
-      const tsKeys = await getCaptchaKeys(env, "turnstile");
-      const rcKeys = await getCaptchaKeys(env, "recaptcha");
-      if (tsKeys.siteKey && tsKeys.secretKey) options.push("turnstile");
-      if (rcKeys.siteKey && rcKeys.secretKey) options.push("recaptcha");
+      for (const m of ["turnstile", "recaptcha", "geetest"]) {
+        const keys = await getCaptchaKeys(env, m);
+        if (keys.siteKey && keys.secretKey) options.push(m);
+      }
       options.push("off");
 
       const currentKey = isEnabled ? currentMode : "off";
@@ -389,10 +387,10 @@ export async function handleAdminConfig(cid, mid, type, key, val, env) {
       } else {
         await setCfg("captcha_mode", next, env);
         await setCfg("enable_verify", "true", env);
-        notice = `已切换: ${next === "turnstile" ? "Cloudflare Turnstile" : "Google reCAPTCHA"}`;
+        notice = `已切换: ${getCaptchaMeta(next).label}`;
       }
       if (options.length === 1) {
-        notice += "\n⚠️ 尚未配置 Turnstile 或 reCAPTCHA 密钥，不会开启人机验证。可在「基础 → 人机验证密钥」里直接在 Bot 内填写。";
+        notice += "\n⚠️ 尚未配置 Turnstile、reCAPTCHA 或极验 GeeTest 密钥，不会开启人机验证。可在「基础 → 人机验证密钥」里直接在 Bot 内填写。";
       }
       return render(`基础配置已更新\n${escapeHTML(notice)}`, { inline_keyboard: [[back]] });
     }
@@ -403,45 +401,49 @@ export async function handleAdminConfig(cid, mid, type, key, val, env) {
 }
 
 async function renderCaptchaKeysView(render, env, back) {
-  const ts = await getCaptchaKeys(env, "turnstile");
-  const rc = await getCaptchaKeys(env, "recaptcha");
+  const modes = ["turnstile", "recaptcha", "geetest"];
   const enabled = await getBool("enable_verify", env);
-  const mode = (await getCfg("captcha_mode", env)) === "recaptcha" ? "recaptcha" : "turnstile";
+  const mode = normalizeCaptchaMode(await getCfg("captcha_mode", env));
   const publicUrl = await getPublicBaseUrl(env).catch(() => "");
   const hostname = publicUrl ? new URL(publicUrl).hostname : "你的 Worker 域名（workers.dev）";
 
-  const text = [
+  const lines = [
     "🔑 <b>人机验证密钥管理（Bot 内直接配置）</b>",
     "",
-    `当前状态: ${enabled ? `✅ 已开启（${mode === "recaptcha" ? "Google reCAPTCHA" : "Cloudflare Turnstile"}）` : "❌ 已关闭（不影响单独开启问答验证）"}`,
-    "",
-    `<b>Turnstile</b>`,
-    `• Site Key: <code>${escapeHTML(maskSecret(ts.siteKey))}</code>`,
-    `• Secret Key: <code>${escapeHTML(maskSecret(ts.secretKey))}</code>`,
-    "",
-    `<b>reCAPTCHA v2</b>`,
-    `• Site Key: <code>${escapeHTML(maskSecret(rc.siteKey))}</code>`,
-    `• Secret Key: <code>${escapeHTML(maskSecret(rc.secretKey))}</code>`,
-    "",
-    "💡 Bot 内填写的密钥保存在 D1 数据库配置表中；若 Cloudflare Secrets 也设置过同名变量会自动作为回退。",
-    `⚠️ 在 Turnstile 后台创建站点时，<b>Hostname 必须包含</b>：<code>${escapeHTML(hostname)}</code>（不带 https:// 和斜杠）。`
-  ].join("\n");
+    `当前状态: ${enabled ? `✅ 已开启（${getCaptchaMeta(mode).label}）` : "❌ 已关闭（不影响单独开启问答验证）"}`
+  ];
 
   const enableBtns = [];
-  if (ts.siteKey && ts.secretKey) enableBtns.push({ text: "✅ 启用 Turnstile", callback_data: "config:enable_captcha:turnstile" });
-  if (rc.siteKey && rc.secretKey) enableBtns.push({ text: "✅ 启用 reCAPTCHA", callback_data: "config:enable_captcha:recaptcha" });
+  for (const m of modes) {
+    const meta = getCaptchaMeta(m);
+    const keys = await getCaptchaKeys(env, m);
+    lines.push("", `<b>${meta.label}</b>`, `• ${meta.publicLabel}: <code>${escapeHTML(maskSecret(keys.siteKey))}</code>`, `• ${meta.secretLabel}: <code>${escapeHTML(maskSecret(keys.secretKey))}</code>`);
+    if (keys.siteKey && keys.secretKey) enableBtns.push({ text: `✅ 启用 ${meta.shortLabel}`, callback_data: `config:enable_captcha:${m}` });
+  }
 
-  return render(text, {
+  lines.push(
+    "",
+    "💡 Bot 内填写的密钥保存在 D1 数据库配置表中；若 Cloudflare Secrets / 环境变量也设置过同名变量会自动作为回退。",
+    `⚠️ Turnstile 的 Hostname 填：<code>${escapeHTML(hostname)}</code>（不带 https://）。`,
+    `⚠️ 极验后台「业务模块」的应用地址请填：<code>${escapeHTML(publicUrl || "https://" + hostname)}</code>。`
+  );
+
+  const enableRows = [];
+  for (let i = 0; i < enableBtns.length; i += 2) enableRows.push(enableBtns.slice(i, i + 2));
+
+  return render(lines.join("\n"), {
     inline_keyboard: [
       [
-        { text: "📝 填写 Turnstile", callback_data: "config:setup_captcha:turnstile" },
-        { text: "📝 填写 reCAPTCHA", callback_data: "config:setup_captcha:recaptcha" }
+        { text: "📝 Turnstile", callback_data: "config:setup_captcha:turnstile" },
+        { text: "📝 reCAPTCHA", callback_data: "config:setup_captcha:recaptcha" },
+        { text: "📝 极验 GeeTest", callback_data: "config:setup_captcha:geetest" }
       ],
-      ...(enableBtns.length ? [enableBtns] : []),
+      ...enableRows,
       [
-        { text: "🌐 打开 Turnstile 创建页", url: "https://dash.cloudflare.com/?to=/:account/turnstile" },
+        { text: "🌐 Turnstile 后台", url: "https://dash.cloudflare.com/?to=/:account/turnstile" },
         { text: "🌐 reCAPTCHA 后台", url: "https://www.google.com/recaptcha/admin" }
       ],
+      [{ text: "🌐 极验 4.0 业务后台登录", url: "https://auth.geetest.com/login" }],
       [{ text: "🧹 清除 Bot 内保存的密钥", callback_data: "config:cl_captcha_keys" }],
       [{ text: "🔙 返回基础设置", callback_data: "config:menu:base" }, back]
     ]
@@ -491,13 +493,14 @@ export async function handleAdminInput(id, msg, state, env) {
   }
 
   if (state.key === "captcha_pair_input") {
-    const mode = state.mode === "recaptcha" ? "recaptcha" : "turnstile";
-    const label = mode === "recaptcha" ? "reCAPTCHA" : "Turnstile";
+    const mode = normalizeCaptchaMode(state.mode);
+    const meta = getCaptchaMeta(mode);
+    const label = meta.shortLabel;
     const value = txt.trim();
     if (!/^\S{8,256}$/.test(value)) {
       return api(env.BOT_TOKEN, "sendMessage", {
         chat_id: id,
-        text: `❌ 格式不正确：请只粘贴 ${label} 密钥本身（8–256 位、不能含空格或换行）。可发送 /cancel 取消。`
+        text: `❌ 格式不正确：请只粘贴 ${meta.publicLabel} / ${meta.secretLabel} 本身（8–256 位、不能含空格或换行）。可发送 /cancel 取消。`
       });
     }
 
@@ -505,30 +508,32 @@ export async function handleAdminInput(id, msg, state, env) {
       await setCfg(`admin_state:${id}`, JSON.stringify({ action: "input", key: "captcha_pair_input", mode, step: "secret", siteKey: value }), env);
       return api(env.BOT_TOKEN, "sendMessage", {
         chat_id: id,
-        text: `✅ 已收到 ${label} Site Key。\n\n请继续发送 <b>${label} Secret Key</b>（第 2/2 步）：\n收到后我会立即尝试撤回这条含密钥的消息，并仅显示打码内容。`,
+        text: `✅ 已收到 ${meta.publicLabel}。\n\n请继续发送 <b>${meta.secretLabel}</b>${mode === "geetest" ? "（极验验证私钥）" : ""}（第 2/2 步）：\n收到后我会立即尝试撤回这条含密钥的消息，并仅显示打码内容。`,
         parse_mode: "HTML",
         reply_markup: { inline_keyboard: [[{ text: "❌ 取消输入", callback_data: "config:cancel_input" }]] }
       });
     }
 
     // 第 2 步：两把密钥一起落库
-    const siteCfgKey = mode === "recaptcha" ? "recaptcha_site_key" : "turnstile_site_key";
-    const secretCfgKey = mode === "recaptcha" ? "recaptcha_secret_key" : "turnstile_secret_key";
-    await setCfg(siteCfgKey, state.siteKey, env);
-    await setCfg(secretCfgKey, value, env);
+    await setCfg(meta.siteKeyCfg, state.siteKey, env);
+    await setCfg(meta.secretKeyCfg, value, env);
     await deleteCfg(`admin_state:${id}`, env);
 
     const deleted = await api(env.BOT_TOKEN, "deleteMessage", { chat_id: id, message_id: msg.message_id }).then(() => true).catch(() => false);
     const publicUrl = await getPublicBaseUrl(env).catch(() => "");
     const hostname = publicUrl ? new URL(publicUrl).hostname : "你的 Worker 域名";
+    const domainNote =
+      mode === "geetest"
+        ? `⚠️ 请确认极验业务模块的「应用地址」已配置为：<code>${escapeHTML(publicUrl || "https://" + hostname)}</code>`
+        : `⚠️ 请确认 ${label} 后台的允许域名（Hostname）已包含：<code>${escapeHTML(hostname)}</code>`;
 
     const lines = [
-      `✅ <b>${label} 密钥对已保存</b>（存于 D1，无需去 Cloudflare 添加 Secrets）`,
-      `Site Key: <code>${escapeHTML(maskSecret(state.siteKey))}</code>`,
-      `Secret Key: <code>${escapeHTML(maskSecret(value))}</code>`,
-      deleted ? "🗑 你刚发的含密钥消息已自动撤回。" : "⚠️ 未能自动撤回原消息，建议你手动长按删除一下聊天记录中的 Secret Key。",
+      `✅ <b>${meta.label} 密钥对已保存</b>（存于 D1，无需去 Cloudflare 添加 Secrets）`,
+      `${meta.publicLabel}: <code>${escapeHTML(maskSecret(state.siteKey))}</code>`,
+      `${meta.secretLabel}: <code>${escapeHTML(maskSecret(value))}</code>`,
+      deleted ? "🗑 你刚发的含密钥消息已自动撤回。" : "⚠️ 未能自动撤回原消息，建议你手动长按删除一下聊天记录中的私钥。",
       "",
-      `⚠️ 请确认 ${label} 后台的允许域名（Hostname）已包含：<code>${escapeHTML(hostname)}</code>`
+      domainNote
     ];
     return api(env.BOT_TOKEN, "sendMessage", {
       chat_id: id,

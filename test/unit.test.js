@@ -16,7 +16,7 @@ import {
 import { resetRuntimeCaches } from "../src/config.js";
 import { api, verifyTelegramInitData } from "../src/telegram.js";
 import { getUMeta, maskSecret, normalizeBaseUrl, safeRegexTest } from "../src/utils.js";
-import { getCaptchaKeys } from "../src/verify.js";
+import { getCaptchaKeys, verifyGeeTestCaptcha } from "../src/verify.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -280,4 +280,49 @@ test("验证码密钥读取：D1 内 Bot 保存值优先并支持单项回退到
   assert.ok(!maskSecret("0x4AAAAAAA_SECRET_KEY_SUPER_PRIVATE_12345").includes("SUPER_PRIVATE"));
   assert.ok(maskSecret("abcdefghijklmnop").endsWith("mnop"));
   env._raw.close();
+});
+
+test("极验 4.0 二次校验：HMAC-SHA256 签名与表单格式正确，严格判定 bypass/失败/参数非法", async () => {
+  const captchaId = "647f5ed2ed8acb4be36784e01556bb71";
+  const captchaKey = "b09a7aafbfd83f73b35a9b530d0337bf";
+  const lotNumber = "4dc3cfc2cdff448cad8d13107198d473";
+  const genTime = String(Math.floor(Date.now() / 1000));
+
+  const origFetch = globalThis.fetch;
+  let captured = null;
+  let nextPayload = { status: "success", result: "success", reason: "" };
+  globalThis.fetch = async (url, init) => {
+    captured = { url: String(url), contentType: init.headers["Content-Type"], raw: init.body.toString() };
+    return Response.json(nextPayload);
+  };
+  try {
+    const base = { captchaId, captchaKey, lotNumber, captchaOutput: "out-demo", passToken: "pass-demo", genTime };
+    const r1 = await verifyGeeTestCaptcha(base);
+    assert.equal(r1.passed, true);
+    const expectedSig = crypto.createHmac("sha256", captchaKey).update(lotNumber, "utf8").digest("hex");
+    const sent = new URLSearchParams(captured.raw);
+    assert.equal(captured.url, `https://gcaptcha4.geetest.com/validate?captcha_id=${captchaId}`);
+    assert.equal(captured.contentType, "application/x-www-form-urlencoded");
+    assert.equal(sent.get("sign_token"), expectedSig);
+    assert.equal(sent.get("lot_number"), lotNumber);
+    assert.ok(!captured.raw.includes(captchaKey), "请求体绝不能携带 captcha_key 明文");
+
+    nextPayload = { status: "success", result: "success", reason: "bypass status" };
+    const rBypass = await verifyGeeTestCaptcha(base);
+    assert.equal(rBypass.passed, false);
+    assert.equal(rBypass.bypassed, true);
+
+    nextPayload = { status: "success", result: "fail", reason: "pass_token expire" };
+    assert.equal((await verifyGeeTestCaptcha(base)).passed, false);
+
+    nextPayload = { status: "error", code: "-50005", msg: "illegal gen_time" };
+    assert.equal((await verifyGeeTestCaptcha(base)).passed, false);
+
+    captured = null;
+    const badLocal = await verifyGeeTestCaptcha({ ...base, genTime: "not-a-number" });
+    assert.equal(badLocal.passed, false);
+    assert.equal(captured, null, "本地参数非法不应发出远程请求");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });

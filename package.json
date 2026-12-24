@@ -28,6 +28,12 @@
       },
       "RECAPTCHA_SECRET_KEY": {
         "description": "可选。Google reCAPTCHA v2 密钥。"
+      },
+      "GEETEST_CAPTCHA_ID": {
+        "description": "可选。极验行为验证 4.0 的 captcha_id（也可以直接在 Bot 面板密钥设置里填写，无需加 Secret）。"
+      },
+      "GEETEST_CAPTCHA_KEY": {
+        "description": "可选。极验行为验证 4.0 的服务端 captcha_key（也可以直接在 Bot 面板密钥设置里填写）。"
       }
     }
   },
