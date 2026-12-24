@@ -8,6 +8,13 @@ export const safeParse = (str, fb = {}) => {
   }
 };
 
+export function maskSecret(value) {
+  const s = String(value || "").trim();
+  if (!s) return "未配置";
+  if (s.length < 10) return "已配置（已隐藏）";
+  return `${s.slice(0, 4)}…${s.slice(-4)}`;
+}
+
 export function escapeHTML(t) {
   return (t === undefined || t === null ? "" : String(t))
     .replace(/&/g, "&amp;")

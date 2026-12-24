@@ -15,7 +15,8 @@ import {
 } from "../src/db.js";
 import { resetRuntimeCaches } from "../src/config.js";
 import { api, verifyTelegramInitData } from "../src/telegram.js";
-import { getUMeta, normalizeBaseUrl, safeRegexTest } from "../src/utils.js";
+import { getUMeta, maskSecret, normalizeBaseUrl, safeRegexTest } from "../src/utils.js";
+import { getCaptchaKeys } from "../src/verify.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -258,4 +259,25 @@ test("Workers Builds D1 ID 解析：环境变量优先、真实 ID 保留、列�
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("验证码密钥读取：D1 内 Bot 保存值优先并支持单项回退到 Secrets，打码不泄露全文", async () => {
+  const env = makeEnv();
+  await ensureDatabase(env);
+  env.TURNSTILE_SITE_KEY = "env-site-key-123456";
+  env.TURNSTILE_SECRET_KEY = "env-secret-key-abcdef";
+
+  let keys = await getCaptchaKeys(env, "turnstile");
+  assert.equal(keys.siteKey, "env-site-key-123456");
+  assert.equal(keys.secretKey, "env-secret-key-abcdef");
+
+  await setCfg("turnstile_secret_key", "bot-d1-secret-xyz", env);
+  keys = await getCaptchaKeys(env, "turnstile");
+  assert.equal(keys.siteKey, "env-site-key-123456", "未在 Bot 覆盖的字段回退环境变量");
+  assert.equal(keys.secretKey, "bot-d1-secret-xyz", "Bot 保存的值优先于环境变量");
+
+  assert.equal(maskSecret(""), "未配置");
+  assert.ok(!maskSecret("0x4AAAAAAA_SECRET_KEY_SUPER_PRIVATE_12345").includes("SUPER_PRIVATE"));
+  assert.ok(maskSecret("abcdefghijklmnop").endsWith("mnop"));
+  env._raw.close();
 });

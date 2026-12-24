@@ -362,7 +362,7 @@ async function sendStart(id, msg, env, baseUrl) {
 
   if (vOn) {
     const mode = (await getCfg("captcha_mode", env)) === "recaptcha" ? "recaptcha" : "turnstile";
-    const { siteKey, secretKey } = getCaptchaKeys(env, mode);
+    const { siteKey, secretKey } = await getCaptchaKeys(env, mode);
     if (!siteKey || !secretKey || !url.startsWith("https://")) {
       const reason = !siteKey || !secretKey
         ? `开启了 ${mode} 人机验证，但缺少 SITE_KEY / SECRET_KEY`

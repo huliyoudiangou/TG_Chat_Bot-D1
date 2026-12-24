@@ -226,7 +226,7 @@ test("人机验证缺密钥时绝不静默放行用户，面板轮换只选已�
     }
   });
   st = await h.mockState();
-  assert.ok(st.calls.some(c => c.method === "editMessageText" && String(c.body.text).includes("尚未在 Secrets 中配置")));
+  assert.ok(st.calls.some(c => c.method === "editMessageText" && String(c.body.text).includes("尚未配置 Turnstile 或 reCAPTCHA 密钥")));
 
   const cfg = await (await h.db()).prepare("SELECT value FROM config WHERE key='enable_verify'").first();
   assert.equal(cfg.value, "false");
@@ -454,4 +454,85 @@ test("初始化接口 setWebhook 失败时不写入 setup_initialized 锁死匿�
     body: JSON.stringify({ csrf: pageCsrf, key })
   });
   assert.equal(dr.status, 200);
+});
+
+test("Bot 面板内两步填写验证密钥：自动撤回 Secret、打码展示、一键开启并完成真实用户验证", async t => {
+  const h = await startHarness(); // 完全不配置任何 TURNSTILE Secrets
+  t.after(() => h.close());
+  await h.setup();
+
+  const click = async (data, updateId) => h.webhook({
+    update_id: updateId,
+    callback_query: {
+      id: `cbk${updateId}`,
+      from: { id: 111, first_name: "Admin" },
+      data,
+      message: { message_id: 60, chat: { id: 111, type: "private" } }
+    }
+  });
+
+  await h.webhook(privateMsg(111, "/start", 960001));
+  await click("config:menu:base", 960000);
+  let st = await h.mockState();
+  assert.ok(st.calls.some(c => c.body.reply_markup?.inline_keyboard?.flat().some(b => b.callback_data === "config:menu:keys")), "基础面板应有密钥入口");
+
+  await click("config:menu:keys", 960002);
+  st = await h.mockState();
+  assert.ok(st.calls.some(c => c.method === "editMessageText" && String(c.body.text).includes("人机验证密钥管理") && String(c.body.text).includes("worker.example.test")));
+
+  await click("config:setup_captcha:turnstile", 960003);
+  const siteKey = "0x4AAAAAAA_SITE_KEY_FROM_BOT_123456";
+  const secretKey = "0x4AAAAAAA_SECRET_KEY_SUPER_PRIVATE_12345";
+  await h.webhook(privateMsg(111, siteKey, 960004));
+
+  const secretFixture = privateMsg(111, secretKey, 960005);
+  const secRes = await h.webhook(secretFixture);
+  assert.equal(secRes.status, 200);
+
+  st = await h.mockState();
+  assert.ok(
+    st.calls.some(c => c.method === "deleteMessage" && Number(c.body.message_id) === Number(secretFixture.message.message_id) && Number(c.body.chat_id) === 111),
+    "应自动撤回用户刚发的含 Secret 消息"
+  );
+  const confirmMsg = st.calls.filter(c => c.method === "sendMessage" && Number(c.body.chat_id) === 111 && String(c.body.text).includes("密钥对已保存")).pop();
+  assert.ok(confirmMsg, "应收到保存成功确认");
+  assert.ok(!confirmMsg.body.text.includes(secretKey), "确认消息不得包含完整 Secret Key");
+  assert.ok(confirmMsg.body.text.includes("…"));
+
+  const d1 = await h.db();
+  const savedSecret = await d1.prepare("SELECT value FROM config WHERE key='turnstile_secret_key'").first();
+  assert.equal(savedSecret.value, secretKey);
+  const adminState = await d1.prepare("SELECT value FROM config WHERE key='admin_state:111'").first();
+  assert.equal(adminState, null, "密钥输入状态应已清理");
+
+  // 一键开启
+  await click("config:enable_captcha:turnstile", 960006);
+  const enCfg = await d1.prepare("SELECT value FROM config WHERE key='enable_verify'").first();
+  assert.equal(enCfg.value, "true");
+
+  // 新用户发 /start 拿到验证按钮，验证页使用 Bot 里填的 Site Key
+  await h.webhook(privateMsg(888, "/start", 960007));
+  let uRow = await d1.prepare("SELECT user_state, user_info_json FROM users WHERE user_id='888'").first();
+  assert.equal(uRow.user_state, "pending_turnstile");
+  const nonce = JSON.parse(uRow.user_info_json).verify_nonce;
+  const vPage = await h.fetch(`/verify?user_id=888&nonce=${nonce}`);
+  assert.equal(vPage.status, 200);
+  const vHtml = await vPage.text();
+  assert.ok(vHtml.includes(`data-sitekey="${siteKey}"`), "验证页应使用 D1 中 Bot 保存的 Site Key");
+
+  // 提交第三方验证码（Mock Turnstile 验证成功）-> 进入问答 -> 答对 verified
+  const sub = await h.fetch("/submit_token", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      token: "ok-token",
+      userId: "888",
+      nonce,
+      initData: signInitData({ id: 888, first_name: "U888" })
+    })
+  });
+  assert.equal(sub.status, 200);
+  await h.webhook(privateMsg(888, "2", 960008));
+  uRow = await d1.prepare("SELECT user_state FROM users WHERE user_id='888'").first();
+  assert.equal(uRow.user_state, "verified");
 });

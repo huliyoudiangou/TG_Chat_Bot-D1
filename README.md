@@ -121,27 +121,29 @@
 
 ## 🔐 选配：开启 Turnstile 或 Google reCAPTCHA
 
-默认配置是 `enable_verify=false`、`enable_qa_verify=true`（只问答题）。如果要开启人机验证码：
+默认配置是 `enable_verify=false`、`enable_qa_verify=true`（只问答题）。如果要开启人机验证码，**密钥可以直接在 Telegram Bot 里填，不用去 Cloudflare 添加 Secrets**。
 
-### Cloudflare Turnstile（推荐）
+### 方式 A：直接在 Bot 面板里填密钥（推荐）
 
-1. Cloudflare 控制台 → **Turnstile → Add site**；
-2. Hostname 填你的 Worker 域名（如 `xxx.workers.dev` 或你的自定义域名），模式选 **Managed**；
-3. 在 Worker → **Settings → Variables and Secrets** 添加两个 Secret：
-   - `TURNSTILE_SITE_KEY`
-   - `TURNSTILE_SECRET_KEY`
+1. 私聊机器人 `/start` → **📝 基础** → **🔑 人机验证密钥（Bot 内直接填写）**（面板里也有直达 Turnstile / reCAPTCHA 创建后台的链接按钮）；
+2. 到 Turnstile 后台创建站点（Managed 模式）时，**Hostname 必须填面板里提示的那个 Worker 域名**（如 `xxx.workers.dev`，不带 `https://`），拿到 Site Key 和 Secret Key；
+3. 回到 Bot 点 **📝 填写 Turnstile**（或 reCAPTCHA）：
+   - 第 1 条消息发送 **Site Key**；
+   - 第 2 条消息发送 **Secret Key**——收到后 Bot 会**自动尝试撤回这条含密钥的消息**，只给你看打码后的首尾几位；
+4. 密钥保存在 D1 `config` 表中。点确认消息下方的 **✅ 立即开启此验证码**（或在密钥页点「启用」）即可生效，无需改环境变量、无需重新部署。
 
-### Google reCAPTCHA v2
+其他细节：
 
-1. 在 [Google reCAPTCHA Admin](https://www.google.com/recaptcha/admin) 创建 **reCAPTCHA v2 Checkbox**；
-2. 域名白名单加入 Worker 的域名；
-3. 添加 Secrets：
-   - `RECAPTCHA_SITE_KEY`
-   - `RECAPTCHA_SECRET_KEY`
+- 优先级：**D1 中 Bot 保存的值 → 同名环境变量 Secrets 回退**。密钥页也提供「清除 Bot 内保存的密钥」按钮。
+- 面板**只会在「已配齐密钥（含 D1 里的）的模式」与「关闭」之间轮换**，不会误切到缺密钥模式。若开启后缺密钥或域名不匹配，Bot 不会静默放行用户，管理员可用 `/doctor` 查看检查项。
 
-添加完 Secret 后，在 Telegram 私聊机器人：**`/start` → 基础 → 点击「验证码模式」**。
+### 方式 B：通过 Cloudflare Secrets 配置（同样兼容）
 
-面板**只会在「已配置完整密钥的模式」与「关闭」之间轮换**，不会再误切到缺密钥的模式。若你通过其他方式强行开启了缺密钥的验证码，机器人也**不会静默放行未验证用户**，而会通知主管理员去修复配置（用 `/doctor` 可快速定位）。
+1. 在 Turnstile（或 Google reCAPTCHA v2 Checkbox）后台创建站点，允许域名填 Worker 域名；
+2. 在 Worker → **Settings → Variables and Secrets** 添加 Secret：
+   - Turnstile：`TURNSTILE_SITE_KEY` + `TURNSTILE_SECRET_KEY`
+   - reCAPTCHA：`RECAPTCHA_SITE_KEY` + `RECAPTCHA_SECRET_KEY`
+3. 私聊机器人 `/start` → **基础 → 验证码模式** 点击切换即可。
 
 ---
 

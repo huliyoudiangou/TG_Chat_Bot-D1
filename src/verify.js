@@ -7,10 +7,20 @@ import { escapeHTML, randomHex } from "./utils.js";
 
 const jsSafeString = value => JSON.stringify(value).replace(/</g, "\\u003c").replace(/>/g, "\\u003e").replace(/&/g, "\\u0026");
 
-export function getCaptchaKeys(env, mode) {
-  return mode === "recaptcha"
-    ? { siteKey: env.RECAPTCHA_SITE_KEY || "", secretKey: env.RECAPTCHA_SECRET_KEY || "" }
-    : { siteKey: env.TURNSTILE_SITE_KEY || "", secretKey: env.TURNSTILE_SECRET_KEY || "" };
+// 从 D1 config（Bot 内填写）优先读取，回退到同名环境变量 / Secrets
+export async function getCaptchaKeys(env, mode) {
+  if (mode === "recaptcha") {
+    const [siteKey, secretKey] = await Promise.all([
+      getCfg("recaptcha_site_key", env),
+      getCfg("recaptcha_secret_key", env)
+    ]);
+    return { siteKey: String(siteKey || "").trim(), secretKey: String(secretKey || "").trim() };
+  }
+  const [siteKey, secretKey] = await Promise.all([
+    getCfg("turnstile_site_key", env),
+    getCfg("turnstile_secret_key", env)
+  ]);
+  return { siteKey: String(siteKey || "").trim(), secretKey: String(secretKey || "").trim() };
 }
 
 export async function handleVerifyPage(url, env) {
@@ -22,7 +32,7 @@ export async function handleVerifyPage(url, env) {
   }
 
   const mode = (await getCfg("captcha_mode", env)) === "recaptcha" ? "recaptcha" : "turnstile";
-  const { siteKey } = getCaptchaKeys(env, mode);
+  const { siteKey } = await getCaptchaKeys(env, mode);
   if (!siteKey) return new Response("人机验证密钥未配置，请联系管理员在面板中关闭验证码或使用问答验证。", { status: 400 });
 
   const script = mode === "recaptcha" ? "https://www.google.com/recaptcha/api.js" : "https://challenges.cloudflare.com/turnstile/v0/api.js";
@@ -118,7 +128,7 @@ export async function handleTokenSubmit(req, env) {
       if (!nonce || !savedNonce || expired || nonce !== savedNonce) throw new Error("nonce invalid");
     }
 
-    const { secretKey } = getCaptchaKeys(env, mode);
+    const { secretKey } = await getCaptchaKeys(env, mode);
     if (!secretKey) throw new Error("Captcha secret not configured");
 
     const verifyUrl =

@@ -187,12 +187,12 @@ export async function collectDiagnostics(env, { baseUrl = "", repair = false, ct
     const mode = (await getCfg("captcha_mode", env)) === "recaptcha" ? "recaptcha" : "turnstile";
     const qaOn = await getBool("enable_qa_verify", env);
     if (captchaOn) {
-      const { siteKey, secretKey } = getCaptchaKeys(env, mode);
+      const { siteKey, secretKey } = await getCaptchaKeys(env, mode);
       const label = mode === "recaptcha" ? "Google reCAPTCHA" : "Cloudflare Turnstile";
       if (siteKey && secretKey) {
         add("captcha", "人机验证配置", true, `${label} 密钥已配置（问答验证${qaOn ? "同时开启" : "已关闭"}）`, "", false);
       } else {
-        add("captcha", "人机验证配置", false, `已开启 ${label}，但缺少对应 SITE_KEY / SECRET_KEY`, "补齐对应密钥，或在控制面板把验证码切换为「关闭」（可保留问答验证）。", true);
+        add("captcha", "人机验证配置", false, `已开启 ${label}，但缺少对应 SITE_KEY / SECRET_KEY`, "可在私聊 /start → 基础 → 人机验证密钥 直接在 Bot 内填写，或补齐 Secrets 后点面板关闭验证码。", true);
       }
     } else {
       add("captcha", "人机验证配置", true, `第三方验证码未开启（问答验证${qaOn ? "已开启" : "已关闭"}）`, "", false);

@@ -29,6 +29,11 @@ export const DEFAULTS = {
   captcha_mode: "turnstile", // turnstile 或 recaptcha
   verif_q: "1+1=?\n提示：答案在简介中。",
   verif_a: "2",
+  // 验证码密钥：优先读 D1 中 Bot 面板保存的值，其次回退到同名环境变量 / Secrets
+  turnstile_site_key: "",
+  turnstile_secret_key: "",
+  recaptcha_site_key: "",
+  recaptcha_secret_key: "",
 
   // 风控
   block_threshold: "5",
