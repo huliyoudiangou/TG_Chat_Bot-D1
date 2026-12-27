@@ -202,9 +202,10 @@ function printSummary({ publicUrl, webhookOk, healthOk, botLink, webhookUrl, has
   console.log("数据库状态  : " + (healthOk ? "✅ 健康检查通过" : `ℹ️ 可打开 ${publicUrl}/healthz 或 /setup 查看`));
   if (botLink) console.log("机器人入口  : " + botLink);
   console.log("\n下一步：");
-  console.log("1. 私聊机器人发送 /start 打开控制面板（建议复制上面机器人入口直接点击）。");
-  if (!hasGroup) console.log("2. 把机器人拉进开启话题的超级群并设为管理员，在群里发送 /bind 自动绑定群（无需查 -100 群 ID）。");
-  console.log("3. 以后代码更新只需在本目录执行 npm run deploy:quick（免提问、约 15 秒更新完）。");
+  const steps = ["私聊机器人发送 /start 打开控制面板（建议复制上面机器人入口直接点击）。"];
+  if (!hasGroup) steps.push("把机器人拉进开启话题的超级群并设为管理员，在群里发送 /bind 自动绑定群（无需查 -100 群 ID）。");
+  steps.push("以后代码更新只需在本目录执行 npm run deploy:quick（免提问、约 15 秒更新完）。");
+  steps.forEach((s, i) => console.log(`${i + 1}. ${s}`));
   console.log("═".repeat(62) + "\n");
 }
 
