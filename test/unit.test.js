@@ -23,7 +23,8 @@ import { clearQuestionBank, getQuestionBankCount, seedBuiltinQaManual, importQue
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { deriveSecretHex, extractWorkersDevUrl, parseDotenv } from "../scripts/setup-local.mjs";
+import { deriveSecretHex, extractWorkersDevUrl, parseDotenv, mergeDotenvText, isPlaceholderDbId } from "../scripts/setup-local.mjs";
+import { parseWindowsProxyServer, detectProxy, buildCurlArgs } from "../scripts/http-util.mjs";
 import { isPlaceholderDatabaseId, prepareWranglerD1ForBuild } from "../scripts/build.mjs";
 
 function makeEnv() {
@@ -177,6 +178,35 @@ test("本地部署脚本辅助函数：派生密钥、URL 提取与 dotenv 解�
   assert.equal(extractWorkersDevUrl("Deployed to https://tg-bot.my-sub.workers.dev\n"), "https://tg-bot.my-sub.workers.dev");
   const vars = parseDotenv("# comment\nBOT_TOKEN=abc:123\nADMIN_IDS = 42 \nBROKEN\n");
   assert.deepEqual(vars, { BOT_TOKEN: "abc:123", ADMIN_IDS: "42" });
+
+  const merged = mergeDotenvText("# header\nBOT_TOKEN=old\nOTHER=keep\n", { BOT_TOKEN: "new", ADMIN_IDS: "123" });
+  assert.equal(parseDotenv(merged).BOT_TOKEN, "new");
+  assert.equal(parseDotenv(merged).OTHER, "keep");
+  assert.equal(parseDotenv(merged).ADMIN_IDS, "123");
+
+  assert.equal(isPlaceholderDbId("<DATABASE_ID>"), true);
+  assert.equal(isPlaceholderDbId("00000000-0000-0000-0000-000000000000"), true);
+  assert.equal(isPlaceholderDbId("e53f35a0-0fe9-4ec5-a1a3-edbfb47a3fd6"), false);
+});
+
+test("代理检测与 curl 参数构造：WinINet 多协议串解析、环境变量优先、Token 不进参数只在 stdin", () => {
+  assert.equal(parseWindowsProxyServer("127.0.0.1:7897"), "http://127.0.0.1:7897");
+  assert.equal(parseWindowsProxyServer("http=127.0.0.1:7890;https=127.0.0.1:7897"), "http://127.0.0.1:7897");
+  assert.equal(parseWindowsProxyServer("http=10.0.0.1:80;https=10.0.0.2:443"), "http://10.0.0.2:443");
+  assert.equal(parseWindowsProxyServer(""), "");
+
+  assert.equal(detectProxy({ HTTPS_PROXY: "http://127.0.0.1:9999" }, "win32"), "http://127.0.0.1:9999");
+  assert.equal(detectProxy({ http_proxy: "127.0.0.1:8888" }, "linux"), "http://127.0.0.1:8888");
+
+  const args = buildCurlArgs({
+    method: "POST",
+    url: "https://example.com/setup",
+    headers: { Origin: "https://example.com" },
+    hasBody: true,
+    proxy: "http://127.0.0.1:7897"
+  });
+  assert.ok(args.includes("-x") && args.includes("http://127.0.0.1:7897"));
+  assert.ok(args.includes("--data-binary") && args.includes("@-"));
 });
 
 test("Telegram 429 退避超过总时长上限后不再被外层 catch 二次快速重试", async () => {

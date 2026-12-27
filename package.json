@@ -45,6 +45,7 @@
     "db:migrations:apply": "wrangler d1 migrations apply TG_BOT_DB --remote",
     "db:migrations:apply:local": "wrangler d1 migrations apply TG_BOT_DB --local",
     "deploy": "wrangler deploy",
+    "deploy:quick": "node scripts/setup-local.mjs --update",
     "postdeploy": "node scripts/optional-migrations.mjs",
     "setup": "node scripts/setup-local.mjs"
   },

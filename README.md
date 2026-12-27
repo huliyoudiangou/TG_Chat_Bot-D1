@@ -1,100 +1,90 @@
 # TG Chat Bot D1 · Telegram 双向客服机器人
 
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/huliyoudiangou/TG_Chat_Bot-D1)
+基于 **Cloudflare Workers + D1** 的 Telegram 私聊托管 / 双向客服机器人：私聊消息自动转发到管理员群独立话题，管理员在话题里直接回复；内置人机验证（Turnstile / reCAPTCHA / 极验 4.0）、50 道随机题库、CRM 备注、黑名单、协管、聚合收件箱与关键词自动回复。
 
-基于 **Cloudflare Workers + D1** 的 Telegram 私聊托管 / 双向客服机器人：私聊消息自动转发到管理员群独立话题，管理员在话题里直接回复；内置人机/问答验证、CRM 备注、黑名单、协管、聚合收件箱与关键词自动回复。
+## ⚡ 30 秒一键安装（Windows 直接复制到 PowerShell 回车）
 
-> v4.0 重构重点：**一键部署、自动建库与迁移、自动绑定 Webhook、群内一键绑定管理群**。不再需要复制粘贴单文件代码，也不用再手动拼 `setWebhook` 链接。
+只需电脑装有 **Node.js 20+**（推荐 22 LTS）和可以登录的 Cloudflare 账号，粘贴下面这一行到 **PowerShell** 回车即可：
+
+```powershell
+$f="$env:TEMP\tg-bot-install.ps1";curl.exe -L --fail -sS -H "Accept: application/vnd.github.raw" -H "User-Agent: tg-bot-installer" "https://api.github.com/repos/huliyoudiangou/TG_Chat_Bot-D1/contents/scripts/install.ps1" -o $f;powershell -NoProfile -ExecutionPolicy Bypass -File $f
+```
+
+**它会自动完成**：下载最新代码 → 装依赖 → 自动使用浏览器 OAuth 登录 Cloudflare（权限完整，不会遇到云端构建 Token 权限不足）→ 自动创建/复用 D1 并写入真实 ID → 自动迁移建表（内置 50 道题）→ 上传 `BOT_TOKEN`、`ADMIN_IDS` Secrets 并部署 Worker → **自动绑定 Telegram Webhook 并做健康检查**。
+
+你全程只需要做两件事：① 浏览器弹出的 Cloudflare 授权页点 **Allow（允许）**；② 在终端粘贴 `BOT_TOKEN` 和你的 `ADMIN_IDS`（其余回车用默认）。**以后想更新代码，再运行一次同一条命令即可（检测到已有配置会自动免输入快速更新）。**
 
 ---
 
 ## ✨ 功能一览
 
 - **双向话题客服**：每位用户自动对应一个 Forum Topic，管理员直接回复即可转达
-- **默认零密钥验证**：默认仅开启问答验证，开箱即用；Turnstile / reCAPTCHA 密钥按需选配，支持面板一键切换
+- **两个独立验证模块**：人机验证（Turnstile / reCAPTCHA / 极验 4.0）+ 题库验证（内置 50 题随机抽题、选择题型），密钥都能在 Bot 面板里直接填，默认开箱只开题库验证
 - **可视化控制面板**：欢迎语、关键词回复、屏蔽词、消息类型过滤、协管、备份群、营业状态
 - **CRM 与聚合收件箱**：资料卡备注（`/clear` 清除）、未读消息单卡聚合、黑名单话题联动、置顶资料卡
 - **安全加固**：Webhook `secret_token` 强制校验、Mini App `initData` 验签、跨站与越权回调防护、正则 ReDoS 缓解、幂等去重与限流
 
 ---
 
-## 🚀 方式一：Deploy to Cloudflare 一键部署（推荐）
+## 🚀 方式一：一行命令全自动安装（推荐，成功率最高）
 
-点顶部 **Deploy to Cloudflare** 按钮，Cloudflare 会自动完成：
+### 为什么推荐这种方式而不是纯网页按钮？
 
-1. 在你的 GitHub 账号下克隆出一个新仓库；
-2. **自动创建并绑定 D1 数据库**（绑定名固定为 `TG_BOT_DB`，部署按钮会把官方占位符 `"<DATABASE_ID>"` 替换为真实 UUID）；
-3. 在部署配置页提示你填写变量；
-4. 部署 Worker（表结构由运行时的 `ensureDatabase` 在首次访问 `/setup` 时通过 D1 绑定自动建全；若部署命令走 `npm run deploy` 且构建 Token 有 D1 权限，还会尽力执行远程 SQL migrations）；
-5. 接入 **Workers Builds**：以后你往这个仓库 `git push`，就会自动构建并上线。
+Cloudflare 的网页按钮 / Workers Builds 有两个官方机制限制：
 
-### 如果你不是点按钮，而是手动“导入 Git 仓库”到 Workers Builds
+1. 自动生成的云端构建 Token **默认不含 D1 Read/Edit 权限**（只有 Workers Scripts、KV、R2 等），构建里建库/跑远程 SQL 迁移容易报权限或数据库不存在；
+2. Deploy command 存储在云端设置里（默认 `npx wrangler deploy`），占位 `database_id` 不一定会被改写。
 
-**请特别注意**：Cloudflare 的 **Workers Builds 导入已有 Git 仓库** 流程**不会自动创建 D1，也不会改写 `database_id`**，且默认 Deploy command 固定为 `npx wrangler deploy`（存在云端 Settings → Build 设置里，不会自动调用 `package.json` 的 `deploy` 脚本）。官方自动生成的构建 Token 默认也没有 D1 Read/Edit 权限。
+而**方式一**是在你本机通过浏览器 OAuth 登录 Cloudflare（拥有完整 `d1` 与 `workers` 权限）后，**本机直连 Cloudflare API 部署**，完全绕过云端构建 Token 限制；同时自动处理国内网络常见的 **Windows 系统代理未传给终端** 问题（自动识别系统代理如 `127.0.0.1:7897` 去调 Telegram `setWebhook`）。
 
-本仓库对此做了兼容处理（`scripts/build.mjs` 在 `WORKERS_CI=1` 下自动解析真实 D1 ID），你只需给一次真实 D1 ID（任选一种）：
+### Windows：复制这一行到 PowerShell 回车
 
-- **方式 A：加构建变量（推荐，不动仓库文件）**
-  1. Cloudflare 控制台 → **Storage & Databases → D1 SQL database → Create database**，名字如 `tg-bot-db`，创建后复制 **Database ID (UUID)**。
-  2. 打开你的 Worker / Builds 项目 → **Settings → Build → Build variables and secrets** → 添加普通变量：
-     - 名称：`D1_DATABASE_ID`
-     - 值：刚复制的 UUID
-  3. 保存后回到构建记录点 **Retry build / 重新部署**（或 push 任意提交触发新构建）。之后每次自动构建都会使用它。
+前置条件：安装 **Node.js 20 或更高版本**（推荐 22 LTS，[官网下载](https://nodejs.org/zh-cn/download)）。
 
-- **方式 B：直接改仓库配置**：把 `wrangler.json` 中 `d1_databases[0].database_id` 的 `"<DATABASE_ID>"` 改成你的真实 UUID 并 push。
+```powershell
+$f="$env:TEMP\tg-bot-install.ps1";curl.exe -L --fail -sS -H "Accept: application/vnd.github.raw" -H "User-Agent: tg-bot-installer" "https://api.github.com/repos/huliyoudiangou/TG_Chat_Bot-D1/contents/scripts/install.ps1" -o $f;powershell -NoProfile -ExecutionPolicy Bypass -File $f
+```
 
-> 表结构不需要构建 Token 具备 D1 权限：Worker 部署成功后，你打开 `/setup` 点击 **一键初始化 / 修复** 时，运行时会通过 D1 绑定自动 `CREATE TABLE IF NOT EXISTS` 并补齐缺失列。
+> 说明：这条命令从 `api.github.com` 拉取安装引导脚本，再从 GitHub 官方 ZIP 包下载完整代码（专门绕开部分网络连不上的 `raw.githubusercontent.com`），解压安装到持久目录 `$HOME\TG_Chat_Bot-D1`（即 `C:\Users\你的用户名\TG_Chat_Bot-D1`），不会用完就丢进临时目录。
 
-### 第 1 步：在部署页面填写配置
+脚本会一步步自动执行：
 
-部署页面只需要填写 **2 个 Secret**（外加可选的仓库名 / Worker 名 / D1 名）：
+1. **下载 & 装依赖**：自动使用系统代理（如有）下载最新 ZIP 并运行 `npm install`；
+2. **OAuth 登录**：终端自动打开浏览器进入 Cloudflare 授权页，点 **Allow（允许）** 即可（不用自己建 API Token）；
+3. **只需填 2 个值**：
+   - `BOT_TOKEN`（从 [@BotFather](https://t.me/BotFather) 获取）；
+   - `ADMIN_IDS`（你的 Telegram 数字 ID，可从 [@userinfobot](https://t.me/userinfobot) 查）。
+   - 其余全部直接回车用默认值：`Worker 名` 默认 `tg-chat-bot-d1`、`D1 名` 默认 `tg-bot-db`、群 ID 回车留空（稍后群里发 `/bind` 绑定即可）。建 D1 时脚本通过非交互参数自动处理，**不会再弹 `(Y/n)` 让你选**。
+4. **自动建库 & 建表 & 部署**：自动创建或复用同名 D1（把真实 UUID 写进本地 `wrangler.json`）、跑远程 migrations、一次性上传 Secrets 与代码；
+5. **自动绑定 Webhook & 自检**：脚本自动识别系统代理去调 Telegram `setWebhook`（绑定到 `https://你的域名/webhook` 并带密钥校验），同时调用云端 `/api/setup` 注册命令菜单、检查 `/healthz`，最后打印 Worker 地址、健康状态和机器人私聊链接。
 
-| 字段 | 必填 | 说明 |
-|---|---|---|
-| `BOT_TOKEN` | ✅ 必填 | 找 [@BotFather](https://t.me/BotFather) 用 `/newbot` 创建的机器人 Token |
-| `ADMIN_IDS` | ✅ 必填 | 你自己的 Telegram **数字用户 ID**（主管理员）。可用 [@userinfobot](https://t.me/userinfobot) 查询；多个主管理员用英文逗号分隔 |
+本地密钥会保存在 `$HOME\TG_Chat_Bot-D1\.dev.vars`（已被 `.gitignore` 忽略，不会上传），方便以后免重填。
 
-管理群 ID **不需要在部署时填写**，第 3 步在群里发一条 `/bind` 命令即可自动绑定。仓库 `wrangler.json` 开启了 `keep_vars: true`，也不会在后续部署时误删你在 Cloudflare 控制台手动添加的其他明文变量。
+### 以后更新代码：免输入快速更新（约 15 秒）
 
-**不需要再填的变量：**
+- **方法 A（最省事）**：再运行一次顶部那一行 PowerShell 命令。`install.ps1` 检测到本地已有真实 `database_id` 和 `.dev.vars` 时，会自动进入快速更新模式（不重新问 Token、不改数据库配置）。
+- **方法 B（在项目目录里）**：
+  ```powershell
+  cd $HOME\TG_Chat_Bot-D1
+  npm run deploy:quick
+  ```
+  如果本地还没有 `.dev.vars`（比如老版脚本部署过），直接运行 `npm run deploy` 也能更新代码并保留线上 Secrets 与 Webhook。
 
-- `WORKER_URL`：自动从访问请求或 Webhook 信息推导；只有绑定特殊子路径自定义域名时才需要手动覆盖。
-- `TELEGRAM_WEBHOOK_SECRET`：未手动指定时，自动由 `BOT_TOKEN` 经 HMAC-SHA256 派生（64 位 hex，符合 Telegram 字符规范）。
-- `TURNSTILE_SITE_KEY` / `TURNSTILE_SECRET_KEY` / `RECAPTCHA_*`：默认不开启第三方人机验证码，无需提前准备。
+### macOS / Linux 一行命令（终端执行）
 
-### 第 2 步：打开初始化页，一键绑定 Webhook
+需已装 Node.js 20+、`curl` 和 `unzip`：
 
-部署完成后，打开 Cloudflare 给出的 Worker 地址（例如 `https://tg-chat-bot-d1.xxx.workers.dev`）：
+```bash
+tmp=$(mktemp -d) && curl -fL https://api.github.com/repos/huliyoudiangou/TG_Chat_Bot-D1/zipball/main -o "$tmp/src.zip" && unzip -q "$tmp/src.zip" -d "$tmp/x" && src=$(find "$tmp/x" -maxdepth 1 -mindepth 1 -type d | head -1) && mkdir -p ~/TG_Chat_Bot-D1 && cp -R "$src/." ~/TG_Chat_Bot-D1/ && cd ~/TG_Chat_Bot-D1 && npm install && npm run setup
+```
 
-1. 点击首页的 **进入初始化 / 体检页面**（或直接访问 `/setup`）；
-2. 点击 **一键初始化 / 修复**。
+macOS/Linux 若终端连不上 `api.telegram.org` 但有本地代理，可在运行前加 `export HTTPS_PROXY=http://127.0.0.1:端口`（脚本会自动识别 `HTTPS_PROXY`）。
 
-页面会自动完成并逐项展示结果：
+### 首次部署后在 Telegram 里完成最后一步（绑定管理群）
 
-- D1 表结构检查与初始化；
-- `BOT_TOKEN` 有效性验证（`getMe`）；
-- 自动 `setWebhook` 到 `https://你的域名/webhook`，带上派生的 `secret_token` 和所需 `allowed_updates`；
-- Bot 命令菜单注册；
-- 管理群类型 / 话题开关 / Bot 权限检查（未设置群 ID 时给出 `/bind` 提示）。
-
-> 安全设计：接口不接受浏览器传入的外部 Webhook 地址，只绑定到当前 Worker 自身域名；同时校验同源 `Origin`、CSRF Token 与 IP 频率限制。首次初始化成功后，网页进入保护模式，之后只接受主管理员私聊 `/web` 获取的专属链接（或你自行设置的 `SETUP_TOKEN`）。
-
-### 第 3 步：在 Telegram 里绑定管理群（免查 `-100` 群 ID）
-
-1. 把你的机器人拉进一个**已开启「话题 / Topics」的超级群组**，并设为群管理员（勾选「管理话题」，建议也允许置顶和删除消息）；
-2. 在该群里发送：
-
-   ```text
-   /bind@你的机器人用户名
-   ```
-
-只有 `ADMIN_IDS` 中的**主管理员**才能执行绑定（不会响应编辑消息重复触发，也不会把命令误转发给客户）。绑定成功后会收到确认消息。
-
-> 如果你已在 Cloudflare 控制台手动设置了 `ADMIN_GROUP_ID` 环境变量，可以跳过这一步；也可以在群里执行 `/bind` 换绑到新群。**换绑群时会自动重置未读/黑名单聚合话题，并把老用户的 `topic_id` 清空，使老用户下次发言在新群自动新建话题（旧群历史话题保留不删除）。**
-
-### 第 4 步：开始使用
-
-私聊你的机器人发送 `/start`，主管理员即可打开控制面板。
+1. 把机器人拉进**已开启「话题 / Topics」的超级群组**，设为群管理员（勾选「管理话题」，建议允许置顶和删除消息）；
+2. 在群里发送 `/bind@你的机器人用户名`（只有 `ADMIN_IDS` 中的主管理员能执行）；
+3. 私聊机器人发送 `/start` 即可打开控制面板；验证码密钥可在 **基础 → 人机验证密钥** 里直接粘贴，无需再跑部署脚本。
 
 ---
 
@@ -144,7 +134,7 @@
 
 ## 🔐 选配：开启 Turnstile、Google reCAPTCHA 或极验 GeeTest 4.0
 
-默认配置是 `enable_verify=false`、`enable_qa_verify=true`（只问答题）。如果要开启人机验证码，支持三家服务：**Cloudflare Turnstile**、**Google reCAPTCHA v2**、**极验行为验证 4.0（GeeTest GT4）**。密钥可以直接在 Telegram Bot 里填，不用去 Cloudflare 添加 Secrets。
+默认配置是 `enable_verify=false`、`qa_bank_enabled=true`（只开题库验证）。如果要开启人机验证码，支持三家服务：**Cloudflare Turnstile**、**Google reCAPTCHA v2**、**极验行为验证 4.0（GeeTest GT4）**。密钥可以直接在 Telegram Bot 里填，不用去 Cloudflare 添加 Secrets。
 
 ### 方式 A：直接在 Bot 面板里填密钥（推荐）
 
@@ -177,11 +167,9 @@
 
 ---
 
-## 💻 方式二：本地一条命令交互式部署
+## 💻 方式二：本地手动 Clone 源码部署 / 开发
 
-适合想在自己电脑上完成全部部署、或想不用 GitHub 直接托管部署的人。
-
-准备：安装 **Node.js 20 或更高版本**（推荐 22+）。
+适合想自己改代码、用 `git` 管理版本的人（网络受限时可先给 git 配好系统代理，或用方式一的 ZIP 下载脚本）：
 
 ```bash
 git clone https://github.com/huliyoudiangou/TG_Chat_Bot-D1.git
@@ -200,13 +188,13 @@ npm run setup
 6. 自动调用 Telegram `setWebhook`（若本机网络访问不了 Telegram，会自动改调云端的 `/setup` 接口完成绑定）；
 7. 打印 Worker 地址、健康检查地址和机器人私聊链接。
 
-之后更新代码只需在本地运行：
+之后更新代码推荐运行免提问的 `npm run deploy:quick`（或普通 `npm run deploy`）：
 
 ```bash
-npm run deploy
+npm run deploy:quick
 ```
 
-> ⚠️ **注意**：仓库自带的 `wrangler.json` 里 `database_id` 是官方占位符 `"<DATABASE_ID>"`（供 Deploy 按钮识别替换，或由 Workers Builds 构建脚本通过 `D1_DATABASE_ID` 替换）。本地直接执行 `npm run deploy` 前请先运行一次 `npm run setup` 自动写入真实 D1 ID，或手动填入真实 `database_id`。
+> ⚠️ **注意**：GitHub 模板仓库自带的 `wrangler.json` 里 `database_id` 是官方占位符 `"<DATABASE_ID>"`（供 Deploy 按钮识别替换，或由 Workers Builds 构建脚本通过 `D1_DATABASE_ID` 构建变量替换）。本地直接执行 `npm run deploy` 前请先运行一次 `npm run setup` 自动写入真实 D1 ID，或手动填入真实 `database_id`。
 
 也可以纯手动执行 Wrangler（先改好 `wrangler.json` 的 `database_id` 和 `BOT_TOKEN` 等 Secrets）：
 
@@ -215,6 +203,28 @@ npx wrangler secret put BOT_TOKEN
 npx wrangler secret put ADMIN_IDS
 npm run deploy
 ```
+
+---
+
+## 🌐 方式三（备选）：Cloudflare 网页按钮 / Git 自动构建
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/huliyoudiangou/TG_Chat_Bot-D1)
+
+如果你更想要“以后在 GitHub 网页改代码就自动部署”，可以连接 Workers Builds。但请务必了解它的两个限制，否则第一次构建很容易失败：
+
+1. **Deploy command 存在云端设置里**，Workers Builds 默认执行 `npx wrangler deploy`（不一定调用 `package.json` 的 `deploy` 脚本）。
+2. **自动生成的构建 Token 默认没有 D1 Read/Edit 权限**，所以直接导入 Git 仓库时 Cloudflare **不会自动创建 D1、也不会替换 `wrangler.json` 里的 `<DATABASE_ID>` 占位符**（报 `code: 10181` 找不到数据库）。
+
+**如果一定要走 Git 自动部署，只需一次性这样配：**
+
+1. 先在 Cloudflare 控制台 **Storage & Databases → D1 SQL database** 手动创建一个 D1（如 `tg-bot-db`），复制它的 **Database ID (UUID)**；
+2. 在你连接的 Worker / Builds 项目里打开 **Settings → Build → Build variables and secrets**，添加一个普通构建变量：
+   - 名称：`D1_DATABASE_ID`
+   - 值：刚复制的 UUID
+3. **触发最新 `main` 提交的新构建**（不要只点旧失败 commit 的 Retry）。构建脚本 [scripts/build.mjs](scripts/build.mjs) 会在 Workers Builds 环境（`WORKERS_CI=1`）下自动把 `D1_DATABASE_ID` 写进部署配置并上传到 `TG_BOT_DB` 绑定。
+4. Worker 上线后打开 `https://你的域名/setup` 点一次 **一键初始化 / 修复**（表结构与 50 道内置题库会自动通过 D1 绑定创建，不依赖构建 Token 的 D1 权限）。
+
+如果你不想做以上任何一步，直接用上面的 **方式一（一行命令）** 最省事。
 
 ---
 
