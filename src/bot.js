@@ -266,7 +266,7 @@ async function handlePrivate(msg, env, ctx, baseUrl) {
 
   if (cmd?.name === "help" && authAdmin) {
     const extra = primaryAdmin
-      ? "\n• 私聊 /doctor：系统体检与权限检查\n• 私聊 /setup：自动重绑 Webhook 并体检\n• 私聊 /web：获取网页体检专属链接\n• 私聊 /reset <用户ID>：重置用户验证\n• 在话题群发送 /bind@机器人用户名：绑定/换绑管理群\n• 私聊 /import_qa：导入题库 JSON（或回复 .json 文件）\n• 私聊 /clear_qa：清空题库"
+      ? "\n• 私聊 /doctor：系统体检与权限检查\n• 私聊 /setup：自动重绑 Webhook 并体检\n• 私聊 /web：获取网页体检专属链接\n• 私聊 /reset &lt;用户ID&gt;：重置用户验证\n• 在话题群发送 /bind@机器人用户名：绑定/换绑管理群\n• 私聊 /import_qa：导入题库 JSON（或回复 .json 文件）\n• 私聊 /clear_qa：清空题库"
       : "";
     return api(env.BOT_TOKEN, "sendMessage", {
       chat_id: id,
