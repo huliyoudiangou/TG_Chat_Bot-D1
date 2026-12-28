@@ -33,6 +33,21 @@ function merge(target, patch) {
   return target;
 }
 
+function htmlTagError(txt) {
+  const allowed = new Set(['b','strong','i','em','u','ins','s','strike','del','span','a','code','pre','blockquote','tg-emoji','tg-spoiler']);
+  const re = /<(\\/?)([A-Za-z0-9\\u4e00-\\u9fff][A-Za-z0-9\\u4e00-\\u9fff_-]*)(?=[\\s>])/g;
+  let m;
+  while ((m = re.exec(txt))) {
+    const tag = m[2].toLowerCase();
+    if (!allowed.has(tag)) return 'Bad Request: can\\'t parse entities: Unsupported start tag "' + tag + '"';
+  }
+  const openB = (txt.match(/<b>/g) || []).length;
+  const closeB = (txt.match(/<\\/b>/g) || []).length;
+  const badEntity = /&(?!(amp|lt|gt|quot|#39);)/.test(txt);
+  if (openB !== closeB || badEntity) return "Bad Request: can't parse entities";
+  return null;
+}
+
 export default {
   async fetch(req) {
     const u = new URL(req.url);
@@ -71,7 +86,11 @@ export default {
           };
           return Response.json({ ok: true, result: true });
         case "getWebhookInfo":
-          return Response.json({ ok: true, result: { url: state.webhook.url, pending_update_count: 0, allowed_updates: state.webhook.allowed_updates } });
+          return Response.json({ ok: true, result: { url: state.webhook.url, pending_update_count: 0, allowed_updates: state.webhook.allowed_updates, ...(state.webhookExtra || {}) } });
+        case "deleteWebhook":
+          state.webhook = { url: "", secretToken: "", allowed_updates: [] };
+          state.webhookExtra = {};
+          return Response.json({ ok: true, result: true });
         case "getChat": {
           const g = state.groups[String(body.chat_id)];
           if (!g) return Response.json({ ok: false, error_code: 400, description: "Bad Request: chat not found" }, { status: 400 });
@@ -87,18 +106,15 @@ export default {
         case "createForumTopic":
           state.nextTopic += 1;
           return Response.json({ ok: true, result: { message_thread_id: state.nextTopic, name: body.name } });
-        case "sendMessage": {
+        case "sendMessage":
+        case "editMessageText": {
           const txt = String(body.text || "");
           if (body.parse_mode === "HTML") {
-            const openB = (txt.match(/<b>/g) || []).length;
-            const closeB = (txt.match(/<\\/b>/g) || []).length;
-            const badEntity = /&(?!(amp|lt|gt|quot|#39);)/.test(txt);
-            if (openB !== closeB || badEntity) {
-              return Response.json({ ok: false, error_code: 400, description: "Bad Request: can't parse entities" }, { status: 400 });
-            }
+            const err = htmlTagError(txt);
+            if (err) return Response.json({ ok: false, error_code: 400, description: err }, { status: 400 });
           }
           state.nextMsg += 1;
-          return Response.json({ ok: true, result: { message_id: state.nextMsg, chat: { id: body.chat_id }, text: txt } });
+          return Response.json({ ok: true, result: { message_id: body.message_id || state.nextMsg, chat: { id: body.chat_id }, text: txt } });
         }
         default:
           return Response.json({ ok: true, result: { message_id: 1 } });

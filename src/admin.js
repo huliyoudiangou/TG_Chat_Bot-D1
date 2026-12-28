@@ -17,7 +17,7 @@ import { isAuthAdmin, isPrimaryAdmin } from "./auth.js";
 import { api, getPublicBaseUrl } from "./telegram.js";
 import { manageBlacklist } from "./relay.js";
 import { allCaptchaConfigKeys, getCaptchaKeys, getCaptchaMeta, normalizeCaptchaMode } from "./verify.js";
-import { buildDoctorKeyboard, collectDiagnostics, formatDoctorHtml, getWebSetupUrl } from "./setup.js";
+import { buildDoctorKeyboard, clearWebhookBacklog, collectDiagnostics, formatDoctorHtml, getWebSetupUrl } from "./setup.js";
 import { escapeHTML, getBtns, getUMeta, maskSecret, safeParse } from "./utils.js";
 
 export async function handleCallback(cb, env, baseUrl = "", ctx = null) {
@@ -70,6 +70,31 @@ export async function handleCallback(cb, env, baseUrl = "", ctx = null) {
           });
         } catch {
           return api(env.BOT_TOKEN, "sendMessage", { chat_id: cid, text, parse_mode: "HTML", reply_markup: markup });
+        }
+      }
+
+      if (t === "clear_pending") {
+        await answer("正在清空积压并重绑...");
+        try {
+          const r = await clearWebhookBacklog(env, realBase);
+          const info = r.info || {};
+          const report = await collectDiagnostics(env, { baseUrl: realBase, repair: false, ctx });
+          const text =
+            `🧹 <b>已清空 Webhook 积压更新并重绑完成</b>\n` +
+            `• 当前积压条数：${Number(info.pending_update_count || 0)}\n` +
+            `• Webhook 地址：${escapeHTML(info.url || r.url)}\n\n` +
+            `<i>注：此前卡在 Telegram 队列里的旧更新已被按你的确认丢弃，新消息将从现在开始正常接收。</i>\n\n` +
+            formatDoctorHtml(report);
+          const markup = await buildDoctorKeyboard(env, realBase);
+          return await api(env.BOT_TOKEN, msg?.message_id ? "editMessageText" : "sendMessage", {
+            chat_id: cid,
+            ...(msg?.message_id ? { message_id: msg.message_id } : {}),
+            text,
+            parse_mode: "HTML",
+            reply_markup: markup
+          });
+        } catch (e) {
+          return api(env.BOT_TOKEN, "sendMessage", { chat_id: cid, text: "❌ 清空积压失败：" + (e?.message || e) });
         }
       }
 

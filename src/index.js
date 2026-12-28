@@ -86,7 +86,13 @@ export default {
             await handleUpdate(update, env, ctx, url.origin);
             return new Response("OK", { status: 200 });
           } catch (e) {
-            console.error("Update handling failed (will release claim for retry):", update.update_id, e?.stack || e);
+            console.error("Update handling failed:", update.update_id, e?.stack || e);
+            if (e?.isTelegramClientError) {
+              // 永久性 Telegram 4xx 错误（非 429）：重推也只会反复失败。保留幂等位并确认 200，避免单条毒消息卡死整个 Bot 队列
+              console.warn("Skip non-retryable Telegram 4xx update without retry:", update.update_id, e.message);
+              return new Response("OK (non-retryable skipped)", { status: 200 });
+            }
+            // 网络 / 5xx / 数据库等临时故障：释放幂等占位并返回 500 让 Telegram 稍后重推
             await releaseUpdateClaim(claim.id, env);
             return new Response("Internal Error", { status: 500 });
           }

@@ -102,13 +102,13 @@ export function normalizeBaseUrl(value) {
 }
 
 export function parseIdsToSet(str) {
-  return new Set(
-    (str || "")
-      .toString()
-      .split(/[,，]/)
-      .map(s => s.trim())
-      .filter(Boolean)
-  );
+  // 去掉首尾空格与误粘贴的引号，避免 ADMIN_IDS 写成 "123456" 时因带引号匹配不到
+  const out = new Set();
+  for (const part of (str || "").toString().split(/[,，]/)) {
+    const s = part.trim().replace(/^["']+|["']+$/g, "").trim();
+    if (s) out.add(s);
+  }
+  return out;
 }
 
 export const getUMeta = (tgUser, dbUser, d) => {

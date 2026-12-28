@@ -15,7 +15,7 @@ import {
 } from "../src/db.js";
 import { resetRuntimeCaches } from "../src/config.js";
 import { api, verifyTelegramInitData } from "../src/telegram.js";
-import { getUMeta, maskSecret, normalizeBaseUrl, safeRegexTest } from "../src/utils.js";
+import { getUMeta, maskSecret, normalizeBaseUrl, parseIdsToSet, safeRegexTest } from "../src/utils.js";
 import { getCaptchaKeys, verifyGeeTestCaptcha } from "../src/verify.js";
 import { BUILTIN_QA, toBankRow } from "../src/qa-bank-data.js";
 import { buildSessionFromRow, checkSessionAnswer, parseImportPayload } from "../src/qa-bank.js";
@@ -207,6 +207,43 @@ test("代理检测与 curl 参数构造：WinINet 多协议串解析、环境变
   });
   assert.ok(args.includes("-x") && args.includes("http://127.0.0.1:7897"));
   assert.ok(args.includes("--data-binary") && args.includes("@-"));
+});
+
+test("ADMIN_IDS 解析容错：忽略误粘贴引号、中文逗号与空白", () => {
+  const s = parseIdsToSet(' "123456" , 789，\'987654\' ');
+  assert.ok(s.has("123456") && s.has("789") && s.has("987654"));
+  assert.equal(s.size, 3);
+});
+
+test("api() 统一 HTML 解析容错：实体解析失败自动去 parse_mode 重发一次，普通 400 不误降级", async () => {
+  const origFetch = globalThis.fetch;
+  const bodies = [];
+  let mode = "entity";
+  globalThis.fetch = async (url, init) => {
+    const b = JSON.parse(init.body);
+    bodies.push(b);
+    if (mode === "entity" && b.parse_mode === "HTML") {
+      return Response.json({ ok: false, error_code: 400, description: 'Bad Request: can\'t parse entities: Unsupported start tag "用户id"' }, { status: 400 });
+    }
+    if (mode === "plain400") {
+      return Response.json({ ok: false, error_code: 400, description: "Bad Request: chat not found" }, { status: 400 });
+    }
+    return Response.json({ ok: true, result: { message_id: 77 } });
+  };
+  try {
+    const r = await api("123:tok", "sendMessage", { chat_id: "111", text: "x", parse_mode: "HTML" });
+    assert.equal(r.message_id, 77);
+    assert.equal(bodies.length, 2, "HTML 解析失败应只重发 1 次");
+    assert.equal(bodies[0].parse_mode, "HTML");
+    assert.equal(bodies[1].parse_mode, undefined);
+
+    mode = "plain400";
+    bodies.length = 0;
+    await assert.rejects(api("123:tok", "sendMessage", { chat_id: "111", text: "x" }), /chat not found/);
+    assert.equal(bodies.length, 1, "非 HTML 解析错误的 400 不触发纯文本降级");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });
 
 test("Telegram 429 退避超过总时长上限后不再被外层 catch 二次快速重试", async () => {

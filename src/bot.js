@@ -10,6 +10,7 @@ import {
   getUser,
   importQuestionRows,
   clearQuestionBank,
+  setCfg,
   sql,
   updUser
 } from "./db.js";
@@ -21,6 +22,14 @@ import { handleEdit, manageBlacklist, relayToTopic } from "./relay.js";
 import { handleAdminConfig, handleAdminInput, handleAdminReply, handleCallback } from "./admin.js";
 import { buildDoctorKeyboard, collectDiagnostics, formatDoctorHtml, getWebSetupUrl } from "./setup.js";
 import { escapeHTML, genNonce, safeParse, safeRegexTest } from "./utils.js";
+
+function parseIdsToSetSafe(str) {
+  return (str || "")
+    .toString()
+    .split(/[,，]/)
+    .map(s => s.trim().replace(/^["']|["']$/g, ""))
+    .filter(s => /^\d+$/.test(s));
+}
 
 export function parseCommand(text) {
   const m = /^\s*\/([A-Za-z0-9_]+)(?:@([A-Za-z0-9_]+))?(?:\s+([\s\S]*))?$/.exec(text || "");
@@ -507,19 +516,29 @@ async function handleVerifiedMsg(msg, u, env, ctx) {
 
   const gid = await getAdminGroupId(env);
   if (!gid) {
-    if (acquireLocalLock(`nogroup:user:${id}`, 600_000)) {
-      await api(env.BOT_TOKEN, "sendMessage", { chat_id: id, text: "⏳ 客服系统正在初始化群组配置，您的消息将在稍后重试送达，请稍候。" }).catch(() => {});
+    // 未绑定管理群属于“管理员待完成的配置项”，不是临时故障：不能抛 500 让 Telegram 无限重推。
+    // 使用 D1 时间戳做跨 isolate 限频（内存锁在 Cloudflare 多 isolate 下会失效导致同一分钟收到多条提示）。
+    const now = Date.now();
+    if (now - Number(u.user_info.last_nogroup_notice || 0) > 30 * 60_000) {
+      await updUser(id, { user_info: { last_nogroup_notice: now } }, env).catch(() => {});
+      await api(env.BOT_TOKEN, "sendMessage", {
+        chat_id: id,
+        text: "⚠️ 客服尚未完成管理群绑定，本条消息暂时无法送达（不会重复重试）。请提醒部署者将 Bot 拉入目标话题群并由主管理员发送 /bind 完成绑定后，再重新发送消息。"
+      }).catch(() => {});
     }
-    if (acquireLocalLock("nogroup:admin_alert", 3_600_000)) {
-      for (const adminId of String(env.ADMIN_IDS || "").split(/[,，]/).map(s => s.trim()).filter(Boolean)) {
+
+    const lastAdminAlert = Number(await getCfg("last_nogroup_admin_alert_ts", env).catch(() => 0)) || 0;
+    if (now - lastAdminAlert > 60 * 60_000) {
+      await setCfg("last_nogroup_admin_alert_ts", String(now), env).catch(() => {});
+      const primaryIds = parseIdsToSetSafe(env.ADMIN_IDS);
+      for (const adminId of primaryIds) {
         api(env.BOT_TOKEN, "sendMessage", {
           chat_id: adminId,
-          text: `⚠️ <b>尚未绑定管理群</b>，有用户（ID: <code>${escapeHTML(id)}</code>）发消息未能转发。\n请把 Bot 拉进开启话题的超级群并设为管理员，在群里发送 /bind@机器人用户名，或在私聊 /doctor 检查。`,
-          parse_mode: "HTML"
+          text: `⚠️ 尚未绑定管理群，有用户（ID: ${id}）发消息暂未能转发。\n请把 Bot 拉进开启话题的超级群并设为管理员，在群里发送 /bind@机器人用户名（须由 ADMIN_IDS 中的主管理员发送）。`
         }).catch(() => {});
       }
     }
-    throw new Error("未绑定管理群，暂不确认 Webhook 以便绑定后由 Telegram 重试");
+    return; // 正常返回 200 OK，停止 Telegram 重推积压
   }
 
   return relayToTopic(msg, u, env, ctx);
