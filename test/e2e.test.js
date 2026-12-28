@@ -83,25 +83,117 @@ test("Webhook 密钥校验、update 幂等与瞬时异常释放幂等位以便 T
   assert.equal(dup.status, 200);
   assert.equal(await countPanel(), 1);
 
-  // 注入一次性非重试型 sendMessage 失败（非重试错误也不应被 api() 无意义重试 4 次）
-  await h.mockPatch({ fail: { sendMessage: 1 }, failStatus: 400 });
-  const beforeFail = (await h.mockState()).calls.filter(c => c.method === "sendMessage").length;
+  // 临时 5xx 故障：api 重试耗尽后仍失败 -> 释放幂等占位并返回 500 让 Telegram 重推
+  await h.mockPatch({ fail: { sendMessage: 5 }, failStatus: 500 });
   const uidFail = 500003;
   const failRes = await h.webhook(privateMsg(222, "第一次消息", uidFail));
   assert.equal(failRes.status, 500);
-  const afterFailCalls = (await h.mockState()).calls.filter(c => c.method === "sendMessage").slice(beforeFail);
-  assert.equal(afterFailCalls.length, 1, "400 业务错误不应触发指数退避重试");
 
   const d1 = await h.db();
   const rowAfterFail = await d1.prepare("SELECT * FROM processed_updates WHERE update_id = ?").bind(String(uidFail)).first();
-  assert.equal(rowAfterFail, null, "失败后必须释放 processed_updates 占位");
+  assert.equal(rowAfterFail, null, "临时故障失败后必须释放 processed_updates 占位");
 
-  // 清除故障后原样重推成功，用户收到问答验证
   await h.mockPatch({ fail: { sendMessage: 0 } });
   const retryRes = await h.webhook(privateMsg(222, "第一次消息", uidFail));
   assert.equal(retryRes.status, 200);
   const uRow = await d1.prepare("SELECT user_state FROM users WHERE user_id = ?").bind("222").first();
   assert.equal(uRow.user_state, "pending_verification");
+});
+
+test("永久性 4xx 毒消息不抛 500 卡死队列；/help 的 HTML 文案安全且幂等", async t => {
+  const h = await startHarness();
+  t.after(() => h.close());
+  await h.setup();
+  const d1 = await h.db();
+
+  // 注入 1 次永久性 400：api 不重试、入口确认 200 并保留幂等占位，后续其他用户命令照常处理
+  await h.mockPatch({ fail: { sendMessage: 1 }, failStatus: 400 });
+  const badU = privateMsg(333, "触发故障的消息", 510001);
+  const r1 = await h.webhook(badU);
+  assert.equal(r1.status, 200, "永久性 Telegram 4xx 不应返回 500 引发无限重推");
+  const rowClaimed = await d1.prepare("SELECT * FROM processed_updates WHERE update_id = ?").bind(String(badU.update_id)).first();
+  assert.ok(rowClaimed, "已跳过的毒消息保留幂等占位，重推不会重复执行");
+
+  // 紧接着主管理员发 /help：含 </> 的写法已转义，首次 HTML 发送就成功，不再触发重试积压
+  await h.mockPatch({ fail: { sendMessage: 0 } });
+  const helpUpd = privateMsg(111, "/help", 510002);
+  const rh = await h.webhook(helpUpd);
+  assert.equal(rh.status, 200);
+  const st = await h.mockState();
+  const helpCalls = st.calls.filter(c => c.method === "sendMessage" && Number(c.body.chat_id) === 111 && String(c.body.text).includes("<b>帮助</b>"));
+  assert.equal(helpCalls.length, 1, "/help 首次 HTML 发送即成功，未因解析失败重发");
+  assert.ok(helpCalls[0].body.text.includes("&lt;用户ID&gt;"), "<用户ID> 已正确转义");
+
+  // 再发 /start 立即正常响应，证明没有积压卡死
+  const rStart = await h.webhook(privateMsg(111, "/start", 510003));
+  assert.equal(rStart.status, 200);
+});
+
+test("/doctor 在积压与 500 错误下不再误报核心正常，一键清空积压可恢复", async t => {
+  const h = await startHarness();
+  t.after(() => h.close());
+  await h.setup();
+
+  await h.mockPatch({
+    webhookExtra: {
+      pending_update_count: 7,
+      last_error_message: "Wrong response from the webhook: 500 Internal Server Error",
+      last_error_date: Math.floor(Date.now() / 1000)
+    }
+  });
+
+  await h.webhook(privateMsg(111, "/doctor", 520001));
+  let st = await h.mockState();
+  const docMsg = st.calls.filter(c => c.method === "sendMessage" && Number(c.body.chat_id) === 111 && String(c.body.text).includes("系统体检报告")).pop();
+  assert.ok(docMsg, "应输出体检报告");
+  assert.ok(docMsg.body.text.includes("积压更新 7 条") && docMsg.body.text.includes("500 Internal Server Error"));
+  assert.ok(docMsg.body.text.includes("存在未通过的核心检查项"), "有投递错误时不应误报核心状态正常");
+  assert.ok(!docMsg.body.text.includes("🎉 核心状态正常"), "有误判文案移除");
+  assert.ok(docMsg.body.reply_markup.inline_keyboard.flat().some(b => b.callback_data === "config:clear_pending"));
+
+  // 非主管理员点击清空积压按钮被拒绝
+  await h.webhook({
+    update_id: 520002,
+    callback_query: { id: "cbno", from: { id: 222 }, data: "config:clear_pending", message: { message_id: 5, chat: { id: 222, type: "private" } } }
+  });
+  st = await h.mockState();
+  assert.equal(st.calls.filter(c => c.method === "deleteWebhook").length, 0);
+
+  // 主管理员点击清空积压 -> deleteWebhook(drop_pending_updates) + setWebhook -> 积压清零
+  await h.webhook({
+    update_id: 520003,
+    callback_query: { id: "cbyes", from: { id: 111 }, data: "config:clear_pending", message: { message_id: 50, chat: { id: 111, type: "private" } } }
+  });
+  st = await h.mockState();
+  const delIdx = st.calls.findIndex(c => c.method === "deleteWebhook" && c.body.drop_pending_updates === true);
+  assert.ok(delIdx >= 0, "应调用 deleteWebhook 并丢弃积压");
+  const setAfter = st.calls.findIndex((c, idx) => idx > delIdx && c.method === "setWebhook");
+  assert.ok(setAfter > delIdx, "清空后重新 setWebhook");
+  assert.ok(st.calls.some(c => c.method === "editMessageText" && String(c.body.text).includes("当前积压条数：0")));
+});
+
+test("未绑定管理群时不抛 500 且用 D1 时间戳跨 isolate 限频，绑定后恢复正常转发", async t => {
+  const h = await startHarness({ QA_BANK_ENABLED: "false" }); // 仅题库关闭、无验证码 -> 直接进转发分支
+  t.after(() => h.close());
+  await h.setup(); // 未配置 ADMIN_GROUP_ID，也没 /bind
+
+  for (let i = 0; i < 3; i++) {
+    const r = await h.webhook(privateMsg(444, `未绑群消息${i + 1}`, 530000 + i));
+    assert.equal(r.status, 200, "未绑群属于配置项缺失，返回 200 而不是 500 让 Telegram 狂重推");
+  }
+  let st = await h.mockState();
+  const userNotices = st.calls.filter(c => c.method === "sendMessage" && Number(c.body.chat_id) === 444 && String(c.body.text).includes("尚未完成管理群绑定"));
+  const adminNotices = st.calls.filter(c => c.method === "sendMessage" && Number(c.body.chat_id) === 111 && String(c.body.text).includes("尚未绑定管理群"));
+  assert.equal(userNotices.length, 1, "D1 时间戳限频：连发 3 条只提示用户 1 次");
+  assert.equal(adminNotices.length, 1, "D1 时间戳限频：连发 3 条只提醒管理员 1 次");
+  const cntClaimed = await (await h.db()).prepare("SELECT COUNT(*) AS c FROM processed_updates").first();
+  assert.equal(Number(cntClaimed.c) >= 3, true, "未重推，幂等记录已正常落库");
+
+  // 主管理员完成 /bind 后，用户新发消息立即正常转发
+  await h.webhook(groupMsg(-1001234567890, 111, "/bind@test_bot", 530010));
+  await h.webhook(privateMsg(444, "绑定成功后的首条消息", 530011));
+  st = await h.mockState();
+  assert.ok(st.calls.some(c => c.method === "forwardMessage"), "绑定后恢复转发");
 });
 
 test("默认零密钥问答验证 + /bind 绑定话题群 + 双向转发与群命令不误发给用户", async t => {

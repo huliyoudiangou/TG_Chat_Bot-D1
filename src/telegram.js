@@ -21,6 +21,7 @@ export async function api(token, method, body = {}) {
   const baseBackoff = [200, 500, 1200];
   const totalWaitCapMs = 10_000;
   let waited = 0;
+  let plainFallbackUsed = false;
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
@@ -44,8 +45,27 @@ export async function api(token, method, body = {}) {
           }
         }
         const desc = d?.description || `TG API Error (${errCode})`;
+
+        // 统一 HTML 解析容错：模板里出现未转义的 <xxx> 或裸 & 导致 Telegram 报 can't parse entities 时，
+        // 自动去掉 parse_mode 以纯文本重发一次（不消耗网络重试次数，绝不让模板瑕疵把 Webhook 打成 500）
+        if (
+          errCode === 400 &&
+          !plainFallbackUsed &&
+          body &&
+          body.parse_mode &&
+          /can't parse entities|unsupported start tag|can't find end tag|unclosed tag/i.test(desc)
+        ) {
+          plainFallbackUsed = true;
+          body = { ...body };
+          delete body.parse_mode;
+          console.warn(`TG HTML parse failed on [${method}]，已自动降级纯文本重发`);
+          attempt -= 1;
+          continue;
+        }
+
         const err = new Error(desc);
         err.code = errCode;
+        err.isTelegramClientError = errCode >= 400 && errCode < 500 && errCode !== 429;
         err.noRetry = true; // 已在上方做过完整的重试/退避判断，避免被外层 catch 二次重试绕过 retry_after 上限
         if (method !== "setMessageReaction" && method !== "getWebhookInfo") console.warn(`TG API Error [${method}]:`, desc);
         throw err;

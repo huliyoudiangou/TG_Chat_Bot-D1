@@ -222,20 +222,29 @@ export async function collectDiagnostics(env, { baseUrl = "", repair = false, ct
         const info = await api(env.BOT_TOKEN, "getWebhookInfo");
         const expected = cleanBase ? `${cleanBase}/webhook` : "";
         const urlOk = expected ? info?.url === expected : !!info?.url;
+        const pending = Number(info?.pending_update_count || 0);
+        const lastErr = info?.last_error_message || "";
+        const lastErrDateMs = Number(info?.last_error_date || 0) * 1000;
+        const recentError = !!lastErr && (!lastErrDateMs || Date.now() - lastErrDateMs < 15 * 60_000);
+        // 不仅检查 URL：有积压且近期报错时明确标为未通过，避免误显示“核心状态正常”
+        const healthy = urlOk && !(lastErr && (recentError || pending > 0));
         const extra = [];
-        if (info?.pending_update_count) extra.push(`积压更新 ${info.pending_update_count} 条`);
-        if (info?.last_error_message) extra.push(`最近错误：${info.last_error_message}`);
+        if (pending) extra.push(`积压更新 ${pending} 条`);
+        if (lastErr) extra.push(`最近错误：${lastErr}`);
+        const hint = !urlOk
+          ? "地址与当前 Worker 不一致（或未绑定）。请点下方「修复 Webhook」按钮。"
+          : healthy
+            ? ""
+            : "地址已绑定但存在投递报错/积压：可先点「修复 Webhook」重绑，Telegram 会自动重推积压；若确认旧消息不需要，再点「清空积压重推」。";
+        add("webhook", "Telegram Webhook", healthy, `当前地址：${info?.url || "（未设置）"}${extra.length ? "；" + extra.join("；") : ""}`, hint, true);
         add(
-          "webhook",
-          "Telegram Webhook",
-          urlOk,
-          `当前地址：${info?.url || "（未设置）"}${extra.length ? "；" + extra.join("；") : ""}`,
-          urlOk ? "" : "地址与当前 Worker 不一致（或未绑定）。请点下方「一键初始化/修复」按钮。",
-          true
+          "secret_note",
+          "Webhook 密钥说明",
+          true,
+          healthy ? "请求头 secret_token 已强制校验；当前无异常投递错误记录" : "请求头 secret_token 已开启；修复代码或重绑后，Telegram 会自动重试积压更新",
+          "",
+          false
         );
-        if (urlOk) {
-          add("secret_note", "Webhook 密钥说明", true, "请求头 secret_token 已强制校验；若刚从旧版升级且收不到消息，请点一次「修复 Webhook」", "", false);
-        }
       } catch (e) {
         add("webhook", "Telegram Webhook", false, `getWebhookInfo 失败：${e?.message || e}`);
       }
@@ -447,12 +456,23 @@ export function formatDoctorHtml(report) {
   return lines.join("\n");
 }
 
+export async function clearWebhookBacklog(env, baseUrl = "") {
+  const cleanBase = normalizeBaseUrl(baseUrl || env.WORKER_URL || "");
+  if (!cleanBase) throw new Error("无法确定 Worker 公网地址，无法重绑 Webhook");
+  // 先 drop_pending_updates 删除 Telegram 服务端未送达的积压，再重新 setWebhook（重绑会自动清空积压计数）
+  await api(env.BOT_TOKEN, "deleteWebhook", { drop_pending_updates: true });
+  const r = await setTelegramWebhook(env, cleanBase);
+  return { url: r.webhookUrl, info: r.info };
+}
+
 export async function buildDoctorKeyboard(env, baseUrl = "") {
   const webUrl = await getWebSetupUrl(env, baseUrl).catch(() => "");
   return {
     inline_keyboard: [
-      [{ text: "🔧 一键初始化/修复 Webhook", callback_data: "config:repair_webhook" }, { text: "🔄 重新体检", callback_data: "config:doctor" }],
-      ...(webUrl ? [[{ text: "🌐 网页版初始化", url: webUrl }]] : [])
+      // 短文案避免手机端两个按钮并排时文字被截断
+      [{ text: "🔧 修复 Webhook", callback_data: "config:repair_webhook" }, { text: "🔄 重新体检", callback_data: "config:doctor" }],
+      [{ text: "🧹 清空积压重推", callback_data: "config:clear_pending" }],
+      ...(webUrl ? [[{ text: "🌐 网页版体检", url: webUrl }]] : [])
     ]
   };
 }
